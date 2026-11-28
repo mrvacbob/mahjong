@@ -61,7 +61,7 @@ struct PlayerState: Sendable {
     var ippatsu = false
     var temporaryFuriten = false
     var riichiFuriten = false
-    var kans = 0
+    var kans: Int { melds.count { $0.kind != .chi && $0.kind != .pon } }
     var pao: Pao?
     /// Every discard so far a terminal or honor and none called away.
     var nagashi = true
@@ -98,6 +98,41 @@ enum WinSource {
     case discard
     case robbing(KanKind)
 }
+/// The kans made in a round and what they owe. Each kan made draws one
+/// replacement tile and shows one dora indicator: a closed kan's at once, an open
+/// or added kan's later (rules.md §4.2). The counts change only here, so a fifth
+/// kan, a replacement nobody is owed and an indicator for a kan never made are
+/// all traps, not states.
+struct KanLedger: Hashable, Sendable {
+    private(set) var made = 0
+    private(set) var replacements = 0
+    /// Kan indicators shown (the first indicator of the hand is not counted).
+    private(set) var indicators = 0
+
+    /// Indicators not yet shown: 0 or 1 between steps, 2 only for the moment an
+    /// open or added kan follows another whose indicator is still due.
+    var owed: Int { made - indicators }
+
+    /// A kan is made. The one before it has drawn its replacement.
+    mutating func make() {
+        precondition(made < 4 && replacements == made && owed <= 1, "kan ledger: make")
+        made += 1
+    }
+
+    /// The index of the replacement tile the newest kan draws.
+    mutating func drawReplacement() -> Int {
+        precondition(replacements == made - 1, "kan ledger: replacement")
+        replacements += 1
+        return replacements - 1
+    }
+
+    /// The index of the next dora indicator, now shown.
+    mutating func showIndicator() -> Int {
+        precondition(owed > 0, "kan ledger: indicator")
+        indicators += 1
+        return indicators
+    }
+}
 
 public struct RoundState: Sendable {
     /// Bounds on honba and sticks, and on each starting score, of a position given
@@ -128,13 +163,13 @@ public struct RoundState: Sendable {
     var players: [PlayerState]
     /// Draws made from the live wall.
     var liveDrawn = 0
-    var replacementsDrawn = 0
+    /// The kans made and what each still owes (`KanLedger`).
+    var kan = KanLedger()
+    var replacementsDrawn: Int { kan.replacements }
     /// Completed kans, table-wide.
-    public private(set) var kanCount = 0
+    public var kanCount: Int { kan.made }
     /// Dora indicators shown (1 at the start).
-    var doraShown = 1
-    /// An open or added kan's indicator has not been shown yet.
-    var doraOwed = false
+    var doraShown: Int { 1 + kan.indicators }
     /// Any call so far, a closed kan included: ends the first go-around.
     public private(set) var anyCallMade = false
     /// The open window's choices per seat (empty when no window is open).
@@ -377,22 +412,20 @@ public struct RoundState: Sendable {
     }
 
     mutating func drawReplacement(_ seat: Seat, _ e: inout Emitter) {
-        let t = wall.replacement(replacementsDrawn)
-        replacementsDrawn += 1
+        let t = wall.replacement(kan.drawReplacement())
         players[seat.index].drawn = t
         phase = .turn(seat, .replacementDraw)
         emit(.tsumo(actor: seat, tile: t), &e)
     }
 
-    mutating func revealIndicator(_ e: inout Emitter) {
-        doraShown += 1
-        emit(.dora(marker: wall.doraIndicator(doraShown - 1)), &e)
-    }
-
-    mutating func revealOwed(_ e: inout Emitter) {
-        if doraOwed {
-            doraOwed = false
-            revealIndicator(&e)
+    /// Shows kan indicators until only `leaving` are owed: 0 wherever an owed one
+    /// falls due, 1 straight after an open or added kan, whose own waits for the
+    /// discard.
+    mutating func revealOwed(leaving: Int = 0, _ e: inout Emitter) {
+        while kan.owed > leaving {
+            // Outside `emit`, whose argument is not evaluated when nobody listens.
+            let shown = kan.showIndicator()
+            emit(.dora(marker: wall.doraIndicator(shown)), &e)
         }
     }
 
@@ -550,8 +583,7 @@ public struct RoundState: Sendable {
         // The state is updated before the event, so that the event shows it settled.
         if meld.kind == .daiminkan {
             players[i].refresh()
-            kanCount += 1
-            players[i].kans += 1
+            kan.make()
         } else {
             players[i].counts = Counts(players[i].hand)
             players[i].waits = 0  // 14 − 3k tiles: no waits until the discard
@@ -563,8 +595,7 @@ public struct RoundState: Sendable {
         default: emit(.daiminkan(actor: caller, target: d.seat, tile: d.tile, consumed: meld.consumed), &e)
         }
         if meld.kind == .daiminkan {
-            revealOwed(&e)
-            doraOwed = true
+            revealOwed(leaving: 1, &e)
             drawReplacement(caller, &e)
         }
     }
@@ -648,8 +679,7 @@ public struct RoundState: Sendable {
     mutating func commitKan(_ pk: PendingKan, _ e: inout Emitter) {
         let i = pk.seat.index
         markFuriten(pk.tile.kind, except: pk.seat, closedKan: pk.kind == .closed)
-        kanCount += 1
-        players[i].kans += 1
+        kan.make()
         anyCallMade = true
         for s in 0..<4 { players[s].ippatsu = false }
         switch pk.kind {
@@ -665,7 +695,7 @@ public struct RoundState: Sendable {
             players[i].melds.append(meld)
             players[i].analysisMelds.append(meld.meld)
             players[i].refresh()
-            revealIndicator(&e)
+            revealOwed(&e)  // its own: the announcement settled any older one
         case .added:
             take(pk.tile, from: pk.seat)
             let j = players[i].melds.firstIndex { $0.kind == .pon && $0.tiles[0].kind == pk.tile.kind }!
@@ -673,8 +703,7 @@ public struct RoundState: Sendable {
             players[i].melds[j] = kan
             players[i].analysisMelds[j] = kan.meld
             players[i].refresh()
-            revealOwed(&e)
-            doraOwed = true
+            revealOwed(leaving: 1, &e)
         }
         drawReplacement(pk.seat, &e)
     }
