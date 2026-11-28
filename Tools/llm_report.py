@@ -44,7 +44,7 @@ def to_mpsz(tiles: list[str]) -> str:
 
 def meld_spec(text: str) -> str | None:
     """A meld as the bot's prompt words it, in `melds=` form."""
-    tiles = re.findall(r"\b(\d[mps]r?|[ESWNPFC])\b", text.split(" from seat")[0])
+    tiles = re.findall(r"\b(\d[mps]r?|[ESWNPFC])\b", text.split(" from ")[0])
     kind = text.split()[0]
     letter = {"chi": "c", "pon": "p", "daiminkan": "k", "ankan": "a", "kakan": "s"}.get(kind)
     return letter + to_mpsz(tiles) if letter and tiles else None
@@ -54,7 +54,7 @@ def parse_prompt(prompt: str):
     hand_line = re.search(r"^Your hand: (.*?)(?:   drawn: (\S+))?$", prompt, flags=re.M)
     hand = hand_line.group(1).split()
     drawn = hand_line.group(2)
-    you = prompt.split("You (", 1)[1].split("\nSeat ", 1)[0].split("\n(A discard", 1)[0]
+    you = re.split(r"\n(?:Seat \d|Shimocha) \(", prompt.split("You (", 1)[1], maxsplit=1)[0].split("\n(A discard", 1)[0]
     melds_line = re.search(r"^  melds: (.*)$", you, flags=re.M)
     melds = []
     if melds_line:

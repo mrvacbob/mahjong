@@ -8,8 +8,8 @@ Run it as an external bot that is sent its legal replies:
 
 The model keeps one conversation for the whole game (`--memory game`, the
 default): each decision adds a message with what has happened since its last
-decision, its hand and a numbered list of the legal actions, and on its own turn
-the whole table as well. It answers with a number. Every decision is asked, a
+decision, its hand and its legal actions on a line, and on its own turn the whole table
+as well. It answers with the name of an action. Every decision is asked, a
 forced one included, so the model follows the game turn by turn. Its replies stay
 in the conversation, and so does its hidden reasoning where the provider returns
 it (the client back ends keep theirs in the session).
@@ -56,11 +56,17 @@ UNKNOWN_COST = 0.05
 SYSTEM = """You are playing four-player riichi mahjong under {rules} rules.
 Tiles: 1m-9m are manzu, 1p-9p pinzu, 1s-9s souzu; 5mr, 5pr and 5sr are the red fives;
 E S W N are the winds; P is haku (white dragon), F is hatsu (green), C is chun (red).
-Seats are numbered 0 to 3 in turn order. You are seat {seat}.
-On each decision you are shown {shown} and a numbered list of
-your legal actions. Choose the action a strong player would. Keep your reasoning
-short, and end your reply with a line of the form
-ANSWER: <number>"""
+The other three players are named by where they sit from you, which never changes
+during the game: Shimocha plays right after you, Toimen sits across, and Kamicha
+plays right before you (the only player whose discards you can chi). Seat winds
+change each hand and are given with the table.
+On each decision you are shown {shown} and your
+legal actions. Choose the action a strong player would. Keep your reasoning
+short, and end your reply with a line naming one of the actions as it was listed,
+for example
+ANSWER: discard 6m
+ANSWER: pon 5m 5mr
+ANSWER: pass"""
 
 SHOWN = {
     "game": "what has happened since your last decision, your hand (and on your own turn the whole table)",
@@ -112,7 +118,13 @@ class Table:
             self.drawn = None
 
     def who(self, s: int) -> str:
-        return "you" if s == self.seat else f"seat {s}"
+        """A player's name: by where they sit from this seat."""
+        return ("You", "Shimocha", "Toimen", "Kamicha")[(s - self.seat) % 4]
+
+    def by_player(self, values: list[int]) -> str:
+        order = [(self.seat + i) % 4 for i in range(4)]
+        return ", ".join(f"{self.who(s)} {values[s]:+d}" if min(values) < 0 or max(values) < 1000
+                         else f"{self.who(s)} {values[s]}" for s in order)
 
     def apply(self, m: dict) -> None:
         t, a = m["type"], m.get("actor")
@@ -124,7 +136,7 @@ class Table:
                        m["scores"], m["tehais"][self.seat])
             self.last = "The hand has just been dealt."
             self.news.append(f"--- New hand: {WINDS[self.bakaze]} {self.kyoku}, honba {self.honba}. "
-                             f"Dealer: seat {self.oya}. Scores: {self.scores}. ---")
+                             f"Dealer: {self.who(self.oya)}. Scores: {self.by_player(self.scores)}. ---")
         elif t == "tsumo":
             self.draws += 1
             if me:
@@ -136,31 +148,31 @@ class Table:
                 self.take(m["pai"])
             mark = "*" if self.riichi[a] == "declared" else ""
             self.ponds[a].append(m["pai"] + mark)
-            self.last = f"{self.who(a).capitalize()} discarded {m['pai']}."
+            self.last = f"{self.who(a)} discarded {m['pai']}."
             self.news.append(self.last[:-1] + (" (the tile just drawn)" if m.get("tsumogiri") else "")
                              + (", declaring riichi." if mark else "."))
         elif t in ("chi", "pon", "daiminkan"):
             if me:
                 for x in m["consumed"]:
                     self.take(x)
-            self.melds[a].append(f"{t} {' '.join(m['consumed'])} + {m['pai']} from seat {m['target']}")
+            self.melds[a].append(f"{t} {' '.join(m['consumed'])} + {m['pai']} from {self.who(m['target'])}")
             if self.ponds[m["target"]]:
                 self.ponds[m["target"]][-1] += "(called)"
-            self.last = f"{self.who(a).capitalize()} called {t} on {m['pai']}."
-            self.news.append(f"{self.who(a).capitalize()} called {t} on {m['pai']} from seat {m['target']}, "
+            self.last = f"{self.who(a)} called {t} on {m['pai']}."
+            self.news.append(f"{self.who(a)} called {t} on {m['pai']} from {self.who(m['target'])}, "
                              f"using {' '.join(m['consumed'])}.")
         elif t == "ankan":
             if me:
                 for x in m["consumed"]:
                     self.take(x)
             self.melds[a].append(f"ankan {' '.join(m['consumed'])}")
-            self.last = f"{self.who(a).capitalize()} declared a closed kan of {m['consumed'][0]}."
+            self.last = f"{self.who(a)} declared a closed kan of {m['consumed'][0]}."
             self.news.append(self.last)
         elif t == "kakan":
             if me:
                 self.take(m["pai"])
             self.melds[a].append(f"kakan {m['pai']} added to the pon of {' '.join(m['consumed'])}")
-            self.last = f"{self.who(a).capitalize()} declared an added kan with {m['pai']}."
+            self.last = f"{self.who(a)} declared an added kan with {m['pai']}."
             self.news.append(self.last)
         elif t == "dora":
             self.dora.append(m["dora_marker"])
@@ -168,7 +180,7 @@ class Table:
         elif t == "reach":
             self.riichi[a] = "declared"
             self.last = ("You declared riichi; now choose the riichi discard." if me
-                         else f"Seat {a} declared riichi.")
+                         else f"{self.who(a)} declared riichi.")
             if me:
                 self.news.append("You declared riichi.")
         elif t == "reach_accepted":
@@ -178,20 +190,20 @@ class Table:
             self.kyotaku += 1
         elif t == "hora":
             self.scores = list(m.get("scores", self.scores))
-            how = "tsumo" if m["target"] == a else f"ron from seat {m['target']}"
+            how = "tsumo" if m["target"] == a else f"ron from {self.who(m['target'])}"
             yaku = ", ".join(f"{n} {v}" for n, v in m.get("yakus", []))
-            self.news.append(f"{self.who(a).capitalize()} won by {how} on {m['pai']} ({yaku}). "
-                             f"Score changes: {m['deltas']}.")
+            self.news.append(f"{self.who(a)} won by {how} on {m['pai']} ({yaku}). "
+                             f"Score changes: {self.by_player(m['deltas'])}.")
         elif t == "ryukyoku":
             self.scores = list(m.get("scores", self.scores))
             if m.get("reason") == "exhaustive":
-                tenpai = [f"seat {i}" for i, x in enumerate(m["tenpais"]) if x]
+                tenpai = [self.who(i) for i, x in enumerate(m["tenpais"]) if x]
                 self.news.append(f"Exhaustive draw. Tenpai: {', '.join(tenpai) or 'nobody'}. "
-                                 f"Score changes: {m['deltas']}.")
+                                 f"Score changes: {self.by_player(m['deltas'])}.")
             else:
                 self.news.append(f"Abortive draw ({m.get('reason')}).")
         elif t == "end_game":
-            self.news.append(f"The game is over. Final scores: {m.get('scores')}.")
+            self.news.append(f"The game is over. Final scores: {self.by_player(m.get('scores', self.scores))}.")
 
     def take_news(self) -> str:
         text = "\n".join(self.news)
@@ -202,13 +214,13 @@ class Table:
         seat_wind = lambda s: list(WINDS.values())[(s - self.oya) % 4]
         lines = [
             f"Round: {WINDS[self.bakaze]} {self.kyoku}, honba {self.honba}, riichi sticks on the table {self.kyotaku}.",
-            f"Dealer: seat {self.oya}. Your seat wind: {seat_wind(self.seat)}.",
+            f"Dealer: {self.who(self.oya)}.",
             f"Dora indicators: {' '.join(self.dora)}",
             f"Tiles left in the wall: {max(0, 70 - self.draws)}",
             "",
         ]
-        for s in range(4):
-            name = "You" if s == self.seat else f"Seat {s}"
+        for s in [(self.seat + i) % 4 for i in range(4)]:
+            name = self.who(s)
             riichi = ", in riichi" if self.riichi[s] else ""
             lines.append(f"{name} ({seat_wind(s)}, {self.scores[s]} points{riichi}):")
             lines.append(f"  discards: {' '.join(self.ponds[s]) or '(none)'}")
@@ -233,24 +245,43 @@ def tile_key(t: str):
 
 
 def option_text(o: dict) -> str:
+    """An action's name, as the model is shown it and answers with it."""
     t = o["type"]
     if t == "none":
         return "pass"
     if t == "dahai":
-        return f"discard {o['pai']}" + (" (the tile just drawn)" if o.get("tsumogiri") else "")
+        return f"discard {o['pai']}"
     if t == "reach":
-        return "declare riichi (you choose the discard next)"
+        return "riichi"
     if t == "hora":
-        return "win by tsumo" if o.get("target") == o.get("actor") else f"win by ron on {o.get('pai')}"
+        return "tsumo" if o.get("target") == o.get("actor") else "ron"
     if t == "ryukyoku":
-        return "declare the nine-terminals abortive draw"
+        return "kyuushu"
     if t == "ankan":
-        return f"closed kan of {o['consumed'][0]}"
+        return f"ankan {o['consumed'][0].rstrip('r')}"
     if t == "kakan":
-        return f"added kan with {o['pai']}"
+        return f"kakan {o['pai']}"
     if t == "daiminkan":
-        return f"open kan of {o['pai']}"
-    return f"{t} {o['pai']} using {' '.join(o['consumed'])}"
+        return "daiminkan"
+    return f"{t} {' '.join(o['consumed'])}"
+
+
+def options_text(options: list[dict]) -> str:
+    """The legal actions on a line or two: the discards together, then the rest."""
+    names = [option_text(o) for o in options]
+    discards = list(dict.fromkeys(n.split()[1] for n in names if n.startswith("discard ")))
+    rest = list(dict.fromkeys(n for n in names if not n.startswith("discard ")))
+    parts = []
+    if discards:
+        parts.append("discard one of: " + " ".join(discards))
+    if rest:
+        parts.append("; ".join(rest))
+    notes = []
+    if "riichi" in rest:
+        notes.append("riichi: you choose the discard next")
+    if "kyuushu" in rest:
+        notes.append("kyuushu: the nine-terminals abortive draw")
+    return "Your legal actions: " + "; ".join(parts) + ("".join(f"\n({n})" for n in notes))
 
 
 def fallback(options: list[dict]) -> int:
@@ -382,14 +413,38 @@ class CliSession:
         raise ValueError(f"unknown client {self.client}")
 
 
-def parse_answer(text: str, n: int) -> tuple[int | None, str]:
-    """The chosen option (0-based) and how it was read: 'answer', 'loose' or 'none'."""
-    found = re.findall(r"ANSWER:\s*\**\s*(\d+)", text or "", flags=re.I)
-    if found and 1 <= int(found[-1]) <= n:
-        return int(found[-1]) - 1, "answer"
-    nums = re.findall(r"\d+", (text or "").strip().splitlines()[-1]) if (text or "").strip() else []
-    if len(nums) == 1 and 1 <= int(nums[0]) <= n:
-        return int(nums[0]) - 1, "loose"
+def canonical(text: str) -> list[str]:
+    """An action name as words to compare: lower case, no decoration, and the
+    tiles of a call in a fixed order."""
+    words = re.sub(r"[`*_.,:;()\[\]\"']", " ", text.lower()).split()
+    if words and words[0] in ("pon", "chi"):
+        words = [words[0]] + sorted(words[1:])
+    return words
+
+
+def parse_answer(text: str, options: list[dict]) -> tuple[int | None, str]:
+    """The chosen option (0-based) and how it was read: 'answer', 'loose' or 'none'.
+    'loose' is an answer that named a tile or a number where an action was wanted."""
+    found = re.findall(r"ANSWER:[ \t]*([^\n]*)", text or "", flags=re.I)
+    if not found:
+        return None, "none"
+    said = canonical(found[-1])
+    names = [canonical(option_text(o)) for o in options]
+    # Of two discards of one tile, the drawn one is listed and played.
+    order = sorted(range(len(options)), key=lambda i: not options[i].get("tsumogiri"))
+    for i in order:
+        if names[i] == said:
+            return i, "answer"
+    for i in order:  # a bare tile for a discard, or "kan"/"win" where only one fits
+        n = names[i]
+        if (n[0] == "discard" and said == n[1:]) or (said == ["discard"] + n[1:]):
+            return i, "loose"
+    if len(said) == 1:
+        alias = {"kan": ("ankan", "kakan", "daiminkan"), "win": ("tsumo", "ron"), "hora": ("tsumo", "ron"),
+                 "reach": ("riichi",), "none": ("pass",), "skip": ("pass",)}.get(said[0], ())
+        hits = [i for i in order if names[i][0] in alias]
+        if len(hits) == 1:
+            return hits[0], "loose"
     return None, "none"
 
 
@@ -466,13 +521,13 @@ def main() -> int:
         if not options:
             print('{"type":"none"}', flush=True)
             continue
-        listing = "\n".join(f"{i + 1}. {option_text(o)}" for i, o in enumerate(options))
+        listing = options_text(options)
         system = SYSTEM.format(rules=args.rules, seat=table.seat, shown=SHOWN[args.memory])
         if args.memory == "hand":
             system += HAND_MEMORY
         news = table.take_news()
         if args.memory == "none":
-            user = f"{table.describe()}\n\nYour legal actions:\n{listing}"
+            user = f"{table.describe()}\n\n{listing}"
         else:
             # The whole table on the seat's own turn; on another seat's discard
             # the news and the hand are enough.
@@ -482,7 +537,7 @@ def main() -> int:
                 parts.append("The table now:\n" + table.describe(last=False))
             else:
                 parts.append(table.hand_line())
-            parts.append(f"Your legal actions:\n{listing}")
+            parts.append(listing)
             user = "\n\n".join(x for x in parts if x)
         if not messages or args.memory == "none":
             messages = [{"role": "system", "content": system}]
@@ -518,7 +573,7 @@ def main() -> int:
                 # The model's hidden reasoning, as the provider returned it: it goes
                 # back unchanged with the reply, so the model keeps its own thoughts.
                 thoughts = msg.get("reasoning_details")
-                choice, how = parse_answer(text, len(options))
+                choice, how = parse_answer(text, options)
                 finish = (reply.get("choices") or [{}])[0].get("finish_reason")
                 if choice is None and finish == "length":
                     how = "truncated"  # the token limit ran out before an answer
