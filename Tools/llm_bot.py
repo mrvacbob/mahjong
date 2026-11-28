@@ -13,6 +13,8 @@ the whole table as well. It answers with a number. Every decision is asked, a
 forced one included, so the model follows the game turn by turn. Its replies stay
 in the conversation, and so does its hidden reasoning where the provider returns
 it (the client back ends keep theirs in the session).
+`--memory hand` starts a new conversation each hand: when a hand ends the model
+is asked for a short note to itself, and the next hand opens with that note.
 `--memory none` asks each decision afresh with the whole table and nothing else.
 
 The key is read from --key-file and is never printed or logged. Spending is
@@ -64,6 +66,16 @@ SHOWN = {
     "game": "what has happened since your last decision, your hand (and on your own turn the whole table)",
     "none": "the table as you see it",
 }
+SHOWN["hand"] = SHOWN["game"]
+
+HAND_MEMORY = """
+You remember only the current hand. When a hand ends you will be asked to write a
+note to yourself; that note is all you keep from the hands before."""
+
+NOTE_REQUEST = """This hand is over. Write the note you will be given at the start of the next hand.
+It replaces your previous note, so carry forward anything from it that still
+matters: how each opponent plays, the score situation, what you mean to do. Keep
+it under 200 words. Reply with the note only."""
 
 
 class Table:
@@ -394,8 +406,9 @@ def main() -> int:
                     help="reasoning effort (default: medium, the most the benchmark allows)")
     ap.add_argument("--forget-reasoning", action="store_true",
                     help="keep only the visible replies in the conversation, not the hidden reasoning")
-    ap.add_argument("--memory", choices=["game", "none"], default="game",
-                    help="game: one conversation per game; none: each decision asked afresh")
+    ap.add_argument("--memory", choices=["game", "hand", "none"], default="game",
+                    help="game: one conversation per game; hand: one per hand, with a note the "
+                         "model writes for itself carried between hands; none: each decision asked afresh")
     ap.add_argument("--http-timeout", type=float, default=150.0)
     args = ap.parse_args()
 
@@ -414,6 +427,7 @@ def main() -> int:
     session = str(uuid.uuid4())
     messages: list[dict] = []  # the game's conversation (--memory game)
     cli_session = None
+    note = ""  # what the model told itself to remember (--memory hand)
 
     for line in sys.stdin:
         line = line.strip()
@@ -422,6 +436,31 @@ def main() -> int:
         m = json.loads(line)
         if m["type"] == "end":
             break
+        if m["type"] == "start_kyoku" and args.memory == "hand" and len(messages) > 1:
+            # The last hand's conversation ends with the model's note to itself.
+            if not fake and (cli or ledger.spent() < args.budget):
+                user = "\n\n".join(x for x in (table.take_news(), NOTE_REQUEST) if x)
+                messages.append({"role": "user", "content": user})
+                record = {"t": time.time(), "kind": "note", "model": args.model, "seat": table.seat,
+                          "session": session, "memory": args.memory, "effort": args.reasoning,
+                          "round": f"{table.bakaze}{table.kyoku}-{table.honba}", "prompt": user}
+                started = time.time()
+                try:
+                    reply = cli_session.ask(user, fresh=False) if cli else ask(args.model, key, messages, session, args)
+                    usage = reply.get("usage") or {}
+                    if not cli:
+                        cost = usage.get("cost")
+                        ledger.add(cost if isinstance(cost, (int, float)) else UNKNOWN_COST, args.model)
+                    written = ((reply.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                    if written.strip():
+                        note = written.strip()
+                    record.update(reply=written, usage=usage, seconds=round(time.time() - started, 2))
+                except (urllib.error.URLError, TimeoutError, OSError, ValueError, subprocess.TimeoutExpired) as e:
+                    record.update(error=f"{type(e).__name__}: {e}", seconds=round(time.time() - started, 2))
+                if log:
+                    log.write(json.dumps(record) + "\n")
+                    log.flush()
+            messages, cli_session = [], None
         table.apply(m)
         options = m.get("possible_actions")
         if not options:
@@ -429,6 +468,8 @@ def main() -> int:
             continue
         listing = "\n".join(f"{i + 1}. {option_text(o)}" for i, o in enumerate(options))
         system = SYSTEM.format(rules=args.rules, seat=table.seat, shown=SHOWN[args.memory])
+        if args.memory == "hand":
+            system += HAND_MEMORY
         news = table.take_news()
         if args.memory == "none":
             user = f"{table.describe()}\n\nYour legal actions:\n{listing}"
@@ -445,6 +486,8 @@ def main() -> int:
             user = "\n\n".join(x for x in parts if x)
         if not messages or args.memory == "none":
             messages = [{"role": "system", "content": system}]
+            if args.memory == "hand" and note:
+                user = f"Your note to yourself from the earlier hands:\n{note}\n\n{user}"
         messages.append({"role": "user", "content": user})
         record = {"t": time.time(), "model": args.model, "seat": table.seat, "session": session,
                   "memory": args.memory, "effort": args.reasoning, "turn": len(messages) // 2,

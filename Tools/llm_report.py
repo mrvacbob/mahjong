@@ -149,13 +149,15 @@ def main() -> int:
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     engine = os.path.join(here, "mj")
     for d in sys.argv[1:]:
-        rows = [json.loads(l) for l in open(os.path.join(d, "decisions.jsonl"))]
+        every = [json.loads(l) for l in open(os.path.join(d, "decisions.jsonl"))]
+        notes = [r for r in every if r.get("kind") == "note"]
+        rows = [r for r in every if r.get("kind") != "note"]
         if not rows:
             continue
         how = collections.Counter(r["how"] for r in rows)
         summary = open(os.path.join(d, "summary.txt")).read() if os.path.exists(os.path.join(d, "summary.txt")) else ""
         subs = re.search(r"^substitutions (.*)$", summary, flags=re.M)
-        cost = sum((r.get("usage") or {}).get("cost") or 0 for r in rows)
+        cost = sum((r.get("usage") or {}).get("cost") or 0 for r in every)
         secs = [r["seconds"] for r in rows if "seconds" in r]
         out_tokens = [(r.get("usage") or {}).get("completion_tokens") or 0 for r in rows if r.get("usage")]
         eff = efficiency(rows, engine)
@@ -166,6 +168,8 @@ def main() -> int:
         print(f"  decisions {len(rows)}: " + ", ".join(f"{k} {v}" for k, v in how.most_common()))
         if subs:
             print(f"  engine substitutions: {subs.group(1)}")
+        if notes:
+            print(f"  notes to self: {sum(1 for r in notes if (r.get('reply') or '').strip())} written of {len(notes)} asked")
         if res:
             print("  result: " + ", ".join(f"{k} {res[k]}" for k in ("place", "score", "hands", "wins", "deal_ins", "riichi", "calls") if k in res))
         if eff["discards"]:
