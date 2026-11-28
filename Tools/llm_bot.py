@@ -18,6 +18,11 @@ for an answer that cannot be read; after three failed requests in a row the bot
 exits.
 
 `--model fake` chooses without any request, for testing the plumbing.
+
+`--model cli:claude:MODEL` and `--model cli:codex:MODEL` ask a locally installed
+command-line client instead (`claude -p`, `codex exec`), with its tools off and
+in an empty directory, so the model sees only the prompt. Those run on the
+client's own login, need no key, and are not counted in the ledger.
 """
 
 from __future__ import annotations
@@ -25,8 +30,11 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -246,6 +254,40 @@ def ask(model: str, key: str, system: str, user: str, args) -> dict:
     raise AssertionError("unreachable")
 
 
+def ask_cli(spec: str, system: str, user: str, args) -> dict:
+    """One decision through a command-line client; the reply in OpenRouter's shape."""
+    _, client, *rest = spec.split(":", 2)
+    model = rest[0] if rest else None
+    with tempfile.TemporaryDirectory() as empty:
+        if client == "claude":
+            cmd = ["claude", "-p", "--system-prompt", system, "--tools", "", "--strict-mcp-config",
+                   "--no-session-persistence", "--setting-sources", "", "--output-format", "json"]
+            if model:
+                cmd += ["--model", model]
+            if args.reasoning:
+                cmd += ["--effort", args.reasoning]
+            out = subprocess.run(cmd, input=user, capture_output=True, text=True, cwd=empty,
+                                 timeout=args.http_timeout)
+            if out.returncode != 0:
+                raise OSError(f"claude exited {out.returncode}: {out.stderr[-300:]}")
+            d = json.loads(out.stdout)
+            return {"choices": [{"message": {"content": d.get("result") or ""}, "finish_reason": d.get("subtype")}],
+                    "usage": {"cli_cost_equivalent": d.get("total_cost_usd"), **(d.get("usage") or {})}}
+        if client == "codex":
+            last = os.path.join(empty, "last.txt")
+            cmd = ["codex", "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-o", last]
+            if model:
+                cmd += ["-m", model]
+            if args.reasoning:
+                cmd += ["-c", f"model_reasoning_effort={args.reasoning}"]
+            out = subprocess.run(cmd + ["-"], input=system + "\n\n" + user, capture_output=True, text=True,
+                                 cwd=empty, timeout=args.http_timeout)
+            if out.returncode != 0:
+                raise OSError(f"codex exited {out.returncode}: {out.stderr[-300:]}")
+            return {"choices": [{"message": {"content": open(last).read()}, "finish_reason": "stop"}], "usage": {}}
+    raise ValueError(f"unknown client in {spec}")
+
+
 def parse_answer(text: str, n: int) -> tuple[int | None, str]:
     """The chosen option (0-based) and how it was read: 'answer', 'loose' or 'none'."""
     found = re.findall(r"ANSWER:\s*\**\s*(\d+)", text or "", flags=re.I)
@@ -271,8 +313,9 @@ def main() -> int:
     args = ap.parse_args()
 
     fake = args.model == "fake"
+    cli = args.model.startswith("cli:")
     key = ""
-    if not fake:
+    if not fake and not cli:
         if not args.key_file or not args.ledger or args.budget <= 0:
             print("llm_bot: a model needs --key-file, --ledger and --budget", file=sys.stderr)
             return 2
@@ -306,15 +349,16 @@ def main() -> int:
             wins = [i for i, o in enumerate(options) if o["type"] == "hora"]
             if wins:
                 choice = wins[0]
-        elif ledger.spent() >= args.budget:
+        elif not cli and ledger.spent() >= args.budget:
             how = "budget"
         else:
             started = time.time()
             try:
-                reply = ask(args.model, key, system, user, args)
+                reply = ask_cli(args.model, system, user, args) if cli else ask(args.model, key, system, user, args)
                 usage = reply.get("usage") or {}
                 cost = usage.get("cost")
-                ledger.add(cost if isinstance(cost, (int, float)) else UNKNOWN_COST, args.model)
+                if not cli:
+                    ledger.add(cost if isinstance(cost, (int, float)) else UNKNOWN_COST, args.model)
                 msg = (reply.get("choices") or [{}])[0].get("message") or {}
                 text = msg.get("content") or ""
                 choice, how = parse_answer(text, len(options))
@@ -325,7 +369,7 @@ def main() -> int:
                 record.update(reply=text, usage=usage, seconds=round(time.time() - started, 2),
                               finish=(reply.get("choices") or [{}])[0].get("finish_reason"),
                               error=reply.get("error"))
-            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError, subprocess.TimeoutExpired) as e:
                 how = "error"
                 failures += 1
                 detail = ""
