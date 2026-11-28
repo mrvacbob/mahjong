@@ -323,6 +323,23 @@ class Ledger:
             f.write(json.dumps({"t": time.time(), "model": model, "cost": cost}) + "\n")
 
 
+def pace(path: str | None, rpm: float) -> None:
+    """Waits for this process's turn under a requests-per-minute limit shared, through
+    a file, by every bot process given the same path."""
+    if not path or rpm <= 0:
+        return
+    gap = 60.0 / rpm
+    with open(path, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        text = f.read().strip()
+        due = max(time.time(), float(text) if text else 0.0)
+        f.seek(0)
+        f.truncate()
+        f.write(repr(due + gap))  # the next process may go one gap after this one
+    time.sleep(max(0.0, due - time.time()))
+
+
 def ask(model: str, key: str, messages: list[dict], session: str, args) -> dict:
     body = {
         "model": model,
@@ -344,14 +361,15 @@ def ask(model: str, key: str, messages: list[dict], session: str, args) -> dict:
     })
     # A refusal for rate or in-flight spending, or a server error, is worth a few
     # more tries; anything else is not.
-    for attempt in range(4):
+    for attempt in range(6):
+        pace(args.pace_file, args.rpm)
         try:
             with urllib.request.urlopen(req, timeout=args.http_timeout) as r:
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
-            if e.code not in (402, 429, 500, 502, 503, 529) or attempt == 3:
+            if e.code not in (402, 429, 500, 502, 503, 529) or attempt == 5:
                 raise
-            time.sleep(5 * (attempt + 1))
+            time.sleep(60 if e.code == 429 else 5 * (attempt + 1))  # a rate limit resets by the minute
     raise AssertionError("unreachable")
 
 
@@ -465,6 +483,8 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=8000)
     ap.add_argument("--reasoning", choices=["none", "low", "medium", "default"], default="medium",
                     help="reasoning effort (default: medium, the most the benchmark allows)")
+    ap.add_argument("--rpm", type=float, default=0, help="requests per minute, shared through --pace-file")
+    ap.add_argument("--pace-file", help="a file shared by the bot processes that must share --rpm")
     ap.add_argument("--narrate", choices=["may", "do"], default="may",
                     help="whether the prompt permits or asks for narration of the play")
     ap.add_argument("--forget-reasoning", action="store_true",
