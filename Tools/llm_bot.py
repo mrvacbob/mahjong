@@ -62,9 +62,19 @@ plays right before you (the only player whose discards you can chi). Seat winds
 change each hand and are given with the table.
 On each decision you are shown {shown} and your
 legal actions. Play by choosing a legal action from the list, and ending your
-reply with an answer line, e.g.:
-ANSWER: <discard/pon/chi/...> <tiles>
-ANSWER: pass"""
+reply with an answer line in one of these forms:
+ANSWER: discard <tile>
+ANSWER: pon <tile> <tile>
+ANSWER: chi <tile> <tile>
+ANSWER: ankan <tile>
+ANSWER: kakan <tile>
+ANSWER: daiminkan
+ANSWER: riichi
+ANSWER: tsumo
+ANSWER: ron
+ANSWER: kyuushu
+ANSWER: pass
+For pon and chi the two tiles are the ones from your hand, as the list shows them."""
 
 SHOWN = {
     "game": "what has happened since your last decision, your hand (and on your own turn the whole table)",
