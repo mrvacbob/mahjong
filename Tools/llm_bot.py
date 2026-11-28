@@ -61,8 +61,8 @@ during the game: Shimocha plays right after you, Toimen sits across, and Kamicha
 plays right before you (the only player whose discards you can chi). Seat winds
 change each hand and are given with the table.
 On each decision you are shown {shown} and your
-legal actions. Play by choosing a legal action from the list, and ending your
-reply with an answer line in one of these forms:
+legal actions. Play by choosing a legal action from the list. You may narrate your
+play, but end your reply with an answer line in one of these forms:
 ANSWER: discard <tile to discard>
 ANSWER: pon/chi <the two tiles from your hand>
 ANSWER: ankan/kakan <tile to kan>
