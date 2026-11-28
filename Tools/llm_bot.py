@@ -370,7 +370,6 @@ class CliSession:
     def ask(self, user: str, fresh: bool) -> dict:
         """`fresh`: no memory wanted, so every decision starts a new session."""
         args, first = self.args, self.turns == 0 or fresh
-        self.turns += 1
         effort = None if args.reasoning == "default" else args.reasoning
         if self.client == "claude":
             cmd = ["claude", "-p", "--system-prompt", self.system, "--tools", "", "--strict-mcp-config",
@@ -388,6 +387,7 @@ class CliSession:
             if out.returncode != 0:
                 raise OSError(f"claude exited {out.returncode}: {(out.stderr or out.stdout)[-300:]}")
             d = json.loads(out.stdout)
+            self.turns += 1
             return {"choices": [{"message": {"content": d.get("result") or ""}, "finish_reason": d.get("subtype")}],
                     "usage": {"cli_cost_equivalent": d.get("total_cost_usd"), **(d.get("usage") or {})}}
         if self.client == "codex":
@@ -412,6 +412,7 @@ class CliSession:
                 if not found:
                     raise OSError("codex gave no session id")
                 self.id = found.group(1)
+            self.turns += 1
             tokens = re.search(r"tokens used\s*\n?\s*([\d,]+)", out.stderr + out.stdout)
             return {"choices": [{"message": {"content": open(last).read()}, "finish_reason": "stop"}],
                     "usage": {"cli_tokens_used": int(tokens.group(1).replace(",", "")) if tokens else None}}
