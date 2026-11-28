@@ -63,18 +63,10 @@ change each hand and are given with the table.
 On each decision you are shown {shown} and your
 legal actions. Play by choosing a legal action from the list, and ending your
 reply with an answer line in one of these forms:
-ANSWER: discard <tile>
-ANSWER: pon <tile> <tile>
-ANSWER: chi <tile> <tile>
-ANSWER: ankan <tile>
-ANSWER: kakan <tile>
-ANSWER: daiminkan
-ANSWER: riichi
-ANSWER: tsumo
-ANSWER: ron
-ANSWER: kyuushu
-ANSWER: pass
-For pon and chi the two tiles are the ones from your hand, as the list shows them."""
+ANSWER: discard <tile to discard>
+ANSWER: pon/chi <the two tiles from your hand>
+ANSWER: ankan/kakan <tile to kan>
+ANSWER: daiminkan/riichi/tsumo/ron/kyuushu/pass"""
 
 SHOWN = {
     "game": "what has happened since your last decision, your hand (and on your own turn the whole table)",
