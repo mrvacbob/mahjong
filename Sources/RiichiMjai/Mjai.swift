@@ -415,6 +415,30 @@ extension Mjai {
         }
     }
 
+    /// The reply a bot would send for `action` in `decision`, every field filled in.
+    public static func reply(_ action: Action, for decision: Decision) -> String {
+        var target: Seat?, tile: Tile?, consumed: [Tile] = []
+        switch decision.trigger {
+        case .turn(let drawn): tile = drawn
+        case .discard(let t, let from), .kan(let t, let from, _): target = from; tile = t
+        }
+        switch action {
+        case .ankan(let k): consumed = decision.concealed.filter { $0.kind == k }
+        case .daiminkan: if let tile { consumed = decision.concealed.filter { $0.kind == tile.kind } }
+        case .kakan(let t): consumed = decision.pons.first { $0[0].kind == t.kind } ?? []
+        default: break
+        }
+        return reply(action, seat: decision.seat, target: target, tile: tile, consumed: consumed)
+    }
+
+    /// `line` (an encoded event) with `possible_actions` added: the replies that
+    /// `decision` accepts, in the order of its legal actions.
+    public static func offering(_ line: String, _ decision: Decision) -> String {
+        precondition(line.hasSuffix("}"))
+        let offers = decision.legal.map { reply($0, for: decision) }.joined(separator: ",")
+        return line.dropLast() + ",\"possible_actions\":[" + offers + "]}"
+    }
+
     /// The action a bot's reply asks for in `decision`, or nil if the reply does not
     /// fit it: a message type that cannot answer this trigger, another seat's
     /// `actor`, a `target` or `pai` that is not what was offered (a `hora`'s too:

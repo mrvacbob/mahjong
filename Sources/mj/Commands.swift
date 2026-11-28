@@ -80,14 +80,23 @@ func mix64(_ x: UInt64) -> UInt64 {
 /// mixes, so it is not an invertible function of the wall seed.
 func botSeed(_ seed: UInt64) -> UInt64 { mix64(seed ^ 0x5DEE_CE66_D1CE_4E5B) &+ mix64(~seed &* 0xD6E8_FEB8_6659_FD93) }
 
-/// The players for one game: `random`, `eager` or `mjai:COMMAND` per seat.
+/// The command of an external bot spec (`mjai:COMMAND`, or `mjai+offers:COMMAND`
+/// to be sent the legal replies with each decision), or nil for a built-in bot.
+func externalBot(_ spec: String) -> (command: String, offers: Bool)? {
+    if spec.hasPrefix("mjai:") { return (String(spec.dropFirst(5)), false) }
+    if spec.hasPrefix("mjai+offers:") { return (String(spec.dropFirst(12)), true) }
+    return nil
+}
+
+/// The players for one game: `random`, `eager`, `mjai:COMMAND` or
+/// `mjai+offers:COMMAND` per seat.
 /// `seed` seeds the built-in bots' RNGs (see `botSeed`).
 func makePlayers(_ specs: [String], seed: UInt64, timeoutMs: Int) throws -> [any Player] {
-    let names = specs.map { $0.hasPrefix("mjai:") ? "mjai" : $0 }
+    let names = specs.map { externalBot($0) != nil ? "mjai" : $0 }
     return try (0..<4).map { i -> any Player in
         let spec = specs[i]
-        if spec.hasPrefix("mjai:") {
-            return MjaiBot(seat: Seat(i), command: String(spec.dropFirst(5)), names: names, timeoutMs: timeoutMs)
+        if let bot = externalBot(spec) {
+            return MjaiBot(seat: Seat(i), command: bot.command, names: names, timeoutMs: timeoutMs, offers: bot.offers)
         }
         guard let k = BotKind(rawValue: spec) else { throw UsageError(description: "unknown bot \(spec)") }
         return BuiltinBot(kind: k, rng: BotRNG(state: mix64(seed &+ UInt64(i + 1))))
@@ -95,7 +104,7 @@ func makePlayers(_ specs: [String], seed: UInt64, timeoutMs: Int) throws -> [any
 }
 
 /// `mj selfplay --seed N --games K [--rules tenhou] [--length east|south]
-/// [--bots random|eager|mjai:CMD] [--seat N=BOT] [--scenario NAME] [--out DIR] [--legal]
+/// [--bots random|eager|mjai:CMD|mjai+offers:CMD] [--seat N=BOT] [--scenario NAME] [--out DIR] [--legal]
 /// [--requests FILE] [--check] [--timeout MS] [--quiet]`. `--scenario` plays directed
 /// bots on arranged walls (Directed.swift); `--length east` plays East-only games.
 func selfplay(_ args: [String]) throws -> Int32 {
@@ -124,12 +133,12 @@ func selfplay(_ args: [String]) throws -> Int32 {
         throw UsageError(description: "--scenario plays directed bots at every seat")
     }
     for (s, b) in o.seats { specs[s] = b }
-    let names = specs.map { $0.hasPrefix("mjai:") ? "mjai" : $0 }
-    let label = specs.map { $0.hasPrefix("mjai:") ? "mjai" : $0 }.joined(separator: ",")
+    let names = specs.map { externalBot($0) != nil ? "mjai" : $0 }
+    let label = names.joined(separator: ",")
     // With an external bot at the table, walls must not be predictable: each game
     // gets a fresh 64-bit seed from the system unless --seed is given (for tests),
     // and that seed is recorded only in the trace.
-    let external = specs.contains { $0.hasPrefix("mjai:") }
+    let external = specs.contains { externalBot($0) != nil }
     let randomSeeds = external && o.values["seed"] == nil
     if external && !randomSeeds {
         FileHandle.standardError.write(Data("warning: --seed with an external bot: the bot can predict the walls\n".utf8))

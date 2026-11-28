@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""An mjai bot that asks a language model for each decision.
+
+Run it as an external bot that is sent its legal replies:
+
+    ./mj selfplay --length east --timeout 180000 \\
+        --seat "0=mjai+offers:python3 Tools/llm_bot.py --model VENDOR/MODEL ..."
+
+Each decision is one self-contained request: the table as this seat sees it and a
+numbered list of the legal actions. The model answers with a number. Nothing is
+remembered between decisions except the table itself.
+
+The key is read from --key-file and is never printed or logged. Spending is
+tracked in a ledger file shared by every bot process of a run; once the ledger
+reaches --budget the bot stops calling the model and plays the fallback (pass,
+else discard the drawn tile, else the first discard). The same fallback stands in
+for an answer that cannot be read; after three failed requests in a row the bot
+exits.
+
+`--model fake` chooses without any request, for testing the plumbing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+URL = "https://openrouter.ai/api/v1/chat/completions"
+WINDS = {"E": "East", "S": "South", "W": "West", "N": "North"}
+# What a request is assumed to cost when the reply does not say.
+UNKNOWN_COST = 0.05
+
+SYSTEM = """You are playing four-player riichi mahjong under {rules} rules.
+Tiles: 1m-9m are manzu, 1p-9p pinzu, 1s-9s souzu; 5mr, 5pr and 5sr are the red fives;
+E S W N are the winds; P is haku (white dragon), F is hatsu (green), C is chun (red).
+Seats are numbered 0 to 3 in turn order. You are seat {seat}.
+On each decision you are shown the table as you see it and a numbered list of
+your legal actions. Choose the action a strong player would. Keep your reasoning
+short, and end your reply with a line of the form
+ANSWER: <number>"""
+
+
+class Table:
+    """What one seat can see, folded from the events it is sent."""
+
+    def __init__(self) -> None:
+        self.seat = 0
+        self.scores = [0, 0, 0, 0]
+        self.reset("E", 1, 0, 0, 0, None, [0, 0, 0, 0], [])
+
+    def reset(self, bakaze, kyoku, honba, kyotaku, oya, dora, scores, hand) -> None:
+        self.bakaze, self.kyoku, self.honba, self.kyotaku, self.oya = bakaze, kyoku, honba, kyotaku, oya
+        self.dora = [dora] if dora else []
+        self.scores = list(scores)
+        self.hand = sorted(hand, key=tile_key)
+        self.drawn = None
+        self.ponds = [[], [], [], []]
+        self.melds = [[], [], [], []]
+        self.riichi = [None, None, None, None]  # None, "declared" or "accepted"
+        self.draws = 0
+        self.last = ""
+
+    def take(self, tile: str) -> None:
+        """Removes a tile from the concealed tiles; the drawn tile joins the hand."""
+        if self.drawn == tile:
+            self.drawn = None
+            return
+        if tile in self.hand:
+            self.hand.remove(tile)
+        if self.drawn:
+            self.hand.append(self.drawn)
+            self.hand.sort(key=tile_key)
+            self.drawn = None
+
+    def who(self, s: int) -> str:
+        return "you" if s == self.seat else f"seat {s}"
+
+    def apply(self, m: dict) -> None:
+        t, a = m["type"], m.get("actor")
+        me = a == self.seat
+        if t == "start_game":
+            self.seat = m.get("id", 0)
+        elif t == "start_kyoku":
+            self.reset(m["bakaze"], m["kyoku"], m["honba"], m["kyotaku"], m["oya"], m["dora_marker"],
+                       m["scores"], m["tehais"][self.seat])
+            self.last = "The hand has just been dealt."
+        elif t == "tsumo":
+            self.draws += 1
+            if me:
+                self.drawn = m["pai"]
+                self.last = f"You drew {m['pai']}."
+        elif t == "dahai":
+            if me:
+                self.take(m["pai"])
+            mark = "*" if self.riichi[a] == "declared" else ""
+            self.ponds[a].append(m["pai"] + mark)
+            self.last = f"{self.who(a).capitalize()} discarded {m['pai']}."
+        elif t in ("chi", "pon", "daiminkan"):
+            if me:
+                for x in m["consumed"]:
+                    self.take(x)
+            self.melds[a].append(f"{t} {' '.join(m['consumed'])} + {m['pai']} from seat {m['target']}")
+            if self.ponds[m["target"]]:
+                self.ponds[m["target"]][-1] += "(called)"
+            self.last = f"{self.who(a).capitalize()} called {t} on {m['pai']}."
+        elif t == "ankan":
+            if me:
+                for x in m["consumed"]:
+                    self.take(x)
+            self.melds[a].append(f"ankan {' '.join(m['consumed'])}")
+            self.last = f"{self.who(a).capitalize()} declared a closed kan of {m['consumed'][0]}."
+        elif t == "kakan":
+            if me:
+                self.take(m["pai"])
+            self.melds[a].append(f"kakan {m['pai']} added to the pon of {' '.join(m['consumed'])}")
+            self.last = f"{self.who(a).capitalize()} declared an added kan with {m['pai']}."
+        elif t == "dora":
+            self.dora.append(m["dora_marker"])
+        elif t == "reach":
+            self.riichi[a] = "declared"
+            self.last = ("You declared riichi; now choose the riichi discard." if me
+                         else f"Seat {a} declared riichi.")
+        elif t == "reach_accepted":
+            self.riichi[a] = "accepted"
+            if "scores" in m:
+                self.scores = list(m["scores"])
+            self.kyotaku += 1
+        elif t in ("hora", "ryukyoku"):
+            if "scores" in m:
+                self.scores = list(m["scores"])
+
+    def describe(self) -> str:
+        seat_wind = lambda s: list(WINDS.values())[(s - self.oya) % 4]
+        lines = [
+            f"Round: {WINDS[self.bakaze]} {self.kyoku}, honba {self.honba}, riichi sticks on the table {self.kyotaku}.",
+            f"Dealer: seat {self.oya}. Your seat wind: {seat_wind(self.seat)}.",
+            f"Dora indicators: {' '.join(self.dora)}",
+            f"Tiles left in the wall: {max(0, 70 - self.draws)}",
+            "",
+        ]
+        for s in range(4):
+            name = "You" if s == self.seat else f"Seat {s}"
+            riichi = ", in riichi" if self.riichi[s] else ""
+            lines.append(f"{name} ({seat_wind(s)}, {self.scores[s]} points{riichi}):")
+            lines.append(f"  discards: {' '.join(self.ponds[s]) or '(none)'}")
+            if self.melds[s]:
+                lines.append(f"  melds: {'; '.join(self.melds[s])}")
+        lines.append("(A discard marked * declared riichi.)")
+        lines.append("")
+        lines.append(f"Your hand: {' '.join(self.hand)}" + (f"   drawn: {self.drawn}" if self.drawn else ""))
+        lines.append("")
+        lines.append(self.last)
+        return "\n".join(lines)
+
+
+def tile_key(t: str):
+    if t and t[0].isdigit():
+        return ("mps".index(t[1]), int(t[0]), len(t))
+    return (3, "ESWNPFC".index(t) if t in "ESWNPFC" else 9, 0)
+
+
+def option_text(o: dict) -> str:
+    t = o["type"]
+    if t == "none":
+        return "pass"
+    if t == "dahai":
+        return f"discard {o['pai']}" + (" (the tile just drawn)" if o.get("tsumogiri") else "")
+    if t == "reach":
+        return "declare riichi (you choose the discard next)"
+    if t == "hora":
+        return "win by tsumo" if o.get("target") == o.get("actor") else f"win by ron on {o.get('pai')}"
+    if t == "ryukyoku":
+        return "declare the nine-terminals abortive draw"
+    if t == "ankan":
+        return f"closed kan of {o['consumed'][0]}"
+    if t == "kakan":
+        return f"added kan with {o['pai']}"
+    if t == "daiminkan":
+        return f"open kan of {o['pai']}"
+    return f"{t} {o['pai']} using {' '.join(o['consumed'])}"
+
+
+def fallback(options: list[dict]) -> int:
+    for want in (lambda o: o["type"] == "none",
+                 lambda o: o["type"] == "dahai" and o.get("tsumogiri"),
+                 lambda o: o["type"] == "dahai"):
+        for i, o in enumerate(options):
+            if want(o):
+                return i
+    return 0
+
+
+class Ledger:
+    """Spending shared between the bot processes of a run: one JSON object per line."""
+
+    def __init__(self, path: str | None, budget: float) -> None:
+        self.path, self.budget = path, budget
+
+    def spent(self) -> float:
+        if not self.path:
+            return 0.0
+        try:
+            with open(self.path) as f:
+                fcntl.flock(f, fcntl.LOCK_SH)
+                return sum(json.loads(l).get("cost", 0.0) for l in f if l.strip())
+        except FileNotFoundError:
+            return 0.0
+
+    def add(self, cost: float, model: str) -> None:
+        if not self.path:
+            return
+        with open(self.path, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.write(json.dumps({"t": time.time(), "model": model, "cost": cost}) + "\n")
+
+
+def ask(model: str, key: str, system: str, user: str, args) -> dict:
+    body = {
+        "model": model,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "max_tokens": args.max_tokens,
+        "usage": {"include": True},
+    }
+    if args.reasoning:
+        body["reasoning"] = {"effort": args.reasoning}
+    req = urllib.request.Request(URL, data=json.dumps(body).encode(), method="POST", headers={
+        "Authorization": "Bearer " + key,
+        "Content-Type": "application/json",
+    })
+    # A refusal for rate or in-flight spending, or a server error, is worth a few
+    # more tries; anything else is not.
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=args.http_timeout) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code not in (402, 429, 500, 502, 503, 529) or attempt == 3:
+                raise
+            time.sleep(5 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
+def parse_answer(text: str, n: int) -> tuple[int | None, str]:
+    """The chosen option (0-based) and how it was read: 'answer', 'loose' or 'none'."""
+    found = re.findall(r"ANSWER:\s*\**\s*(\d+)", text or "", flags=re.I)
+    if found and 1 <= int(found[-1]) <= n:
+        return int(found[-1]) - 1, "answer"
+    nums = re.findall(r"\d+", (text or "").strip().splitlines()[-1]) if (text or "").strip() else []
+    if len(nums) == 1 and 1 <= int(nums[0]) <= n:
+        return int(nums[0]) - 1, "loose"
+    return None, "none"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--key-file")
+    ap.add_argument("--rules", default="Mahjong Soul")
+    ap.add_argument("--ledger")
+    ap.add_argument("--budget", type=float, default=0.0, help="stop asking once the ledger reaches this (USD)")
+    ap.add_argument("--log", help="append one JSON object per decision")
+    ap.add_argument("--max-tokens", type=int, default=8000)
+    ap.add_argument("--reasoning", choices=["low", "medium", "high"])
+    ap.add_argument("--http-timeout", type=float, default=150.0)
+    args = ap.parse_args()
+
+    fake = args.model == "fake"
+    key = ""
+    if not fake:
+        if not args.key_file or not args.ledger or args.budget <= 0:
+            print("llm_bot: a model needs --key-file, --ledger and --budget", file=sys.stderr)
+            return 2
+        key = open(args.key_file).read().strip()
+    ledger = Ledger(args.ledger, args.budget)
+    log = open(args.log, "a") if args.log else None
+    table = Table()
+    failures = 0  # requests failed in a row
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        m = json.loads(line)
+        if m["type"] == "end":
+            break
+        table.apply(m)
+        options = m.get("possible_actions")
+        if not options:
+            print('{"type":"none"}', flush=True)
+            continue
+        listing = "\n".join(f"{i + 1}. {option_text(o)}" for i, o in enumerate(options))
+        user = f"{table.describe()}\n\nYour legal actions:\n{listing}"
+        system = SYSTEM.format(rules=args.rules, seat=table.seat)
+        record = {"t": time.time(), "model": args.model, "seat": table.seat,
+                  "round": f"{table.bakaze}{table.kyoku}-{table.honba}", "prompt": user,
+                  "options": [option_text(o) for o in options]}
+        choice, how, text = None, "none", ""
+        if fake:
+            choice, how = fallback(options), "fake"
+            wins = [i for i, o in enumerate(options) if o["type"] == "hora"]
+            if wins:
+                choice = wins[0]
+        elif ledger.spent() >= args.budget:
+            how = "budget"
+        else:
+            started = time.time()
+            try:
+                reply = ask(args.model, key, system, user, args)
+                usage = reply.get("usage") or {}
+                cost = usage.get("cost")
+                ledger.add(cost if isinstance(cost, (int, float)) else UNKNOWN_COST, args.model)
+                msg = (reply.get("choices") or [{}])[0].get("message") or {}
+                text = msg.get("content") or ""
+                choice, how = parse_answer(text, len(options))
+                finish = (reply.get("choices") or [{}])[0].get("finish_reason")
+                if choice is None and finish == "length":
+                    how = "truncated"  # the token limit ran out before an answer
+                failures = 0
+                record.update(reply=text, usage=usage, seconds=round(time.time() - started, 2),
+                              finish=(reply.get("choices") or [{}])[0].get("finish_reason"),
+                              error=reply.get("error"))
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+                how = "error"
+                failures += 1
+                detail = ""
+                if isinstance(e, urllib.error.HTTPError):
+                    detail = e.read().decode(errors="replace")[:500]
+                record.update(error=f"{type(e).__name__}: {e} {detail}", seconds=round(time.time() - started, 2))
+        if choice is None:
+            choice = fallback(options)
+            record["fallback"] = True
+        record.update(how=how, chosen=option_text(options[choice]))
+        if log:
+            log.write(json.dumps(record) + "\n")
+            log.flush()
+        if failures >= 3:
+            # The service is refusing us: stop, so the game shows a crashed bot
+            # and not a model that passed on everything.
+            print("llm_bot: three requests in a row failed; giving up", file=sys.stderr)
+            return 3
+        print(json.dumps(options[choice]), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

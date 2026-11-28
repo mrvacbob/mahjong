@@ -188,6 +188,19 @@ import Riichi
         #expect(try act(#"{"type":"hora","actor":3,"target":3,"pai":"2p"}"#, tsumo) == nil)
     }
 
+    /// The prompt sent to a bot that asked for its offers lists exactly the
+    /// replies the decision accepts.
+    @Test func offersAreTheLegalReplies() throws {
+        let g = try GameState(rules: .tenhou, seed: 3)
+        guard case .turn(let seat, _) = g.phase else { Issue.record("not a turn"); return }
+        let v = g.view(of: seat), d = Mjai.Decision(v)
+        let line = Mjai.offering(#"{"type":"tsumo","actor":0,"pai":"1m"}"#, d)
+        #expect(line.hasPrefix(#"{"type":"tsumo","actor":0,"pai":"1m","possible_actions":[{"#) && line.hasSuffix("]}"))
+        let listed = d.legal.map { Mjai.reply($0, for: d) }
+        #expect(line.contains(listed.joined(separator: ",")))
+        for (a, r) in zip(d.legal, listed) { #expect(Mjai.action(try Mjai.decode(r), for: d) == a) }
+    }
+
     /// `Mjai.reply` writes every field of a call or win, and every legal action
     /// from real games round-trips through `Mjai.decode` and `Mjai.action`.
     @Test func replyRoundTripsEveryOffer() throws {
@@ -210,18 +223,7 @@ import Riichi
                 for seat in Seat.all where !g.legalActions(for: seat).isEmpty {
                     let v = g.view(of: seat), d = Mjai.Decision(v)
                     for a in v.legalActions {
-                        var target: Seat?, tile: Tile?, consumed: [Tile] = []
-                        switch d.trigger {
-                        case .turn(let drawn): tile = drawn
-                        case .discard(let t, let from), .kan(let t, let from, _): target = from; tile = t
-                        }
-                        switch a {
-                        case .ankan(let k): consumed = d.concealed.filter { $0.kind == k }
-                        case .daiminkan: consumed = d.concealed.filter { $0.kind == tile!.kind }
-                        case .kakan(let t): consumed = d.pons.first { $0[0].kind == t.kind }!
-                        default: break
-                        }
-                        let reply = Mjai.reply(a, seat: seat, target: target, tile: tile, consumed: consumed)
+                        let reply = Mjai.reply(a, for: d)
                         #expect(Mjai.action(try Mjai.decode(reply), for: d) == a, "\(reply) for \(a)")
                         checked += 1
                     }

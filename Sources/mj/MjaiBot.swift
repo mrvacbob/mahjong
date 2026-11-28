@@ -188,6 +188,9 @@ struct MjaiBot: Player {
     let seat: Seat
     let names: [String]
     let timeoutMs: Int
+    /// Send the legal replies with the event that asks for a decision, as
+    /// `possible_actions` (bot spec `mjai+offers:COMMAND`).
+    let offers: Bool
     let child: ChildProcess?
     /// Why the bot is no longer asked (it timed out or exited); its later
     /// decisions are substituted and counted under the same reason.
@@ -201,8 +204,9 @@ struct MjaiBot: Player {
     /// A reply other than `none` to an event after the prompt.
     var strayReply: String?
 
-    init(seat: Seat, command: String, names: [String], timeoutMs: Int) {
+    init(seat: Seat, command: String, names: [String], timeoutMs: Int, offers: Bool = false) {
         self.seat = seat
+        self.offers = offers
         self.names = names
         self.timeoutMs = timeoutMs
         child = try? ChildProcess(command: command)
@@ -234,7 +238,9 @@ struct MjaiBot: Player {
         guard dead == nil, let child else { return }
         // One deadline covers sending the event and reading the reply.
         let deadline = ChildProcess.deadline(timeoutMs)
-        switch child.send(Mjai.encode(e, names: names), until: deadline) {
+        var line = Mjai.encode(e, names: names)
+        if offers, let prompt { line = Mjai.offering(line, Mjai.Decision(prompt)) }
+        switch child.send(line, until: deadline) {
         case .sent: break
         case .timeout: dead = .timeout; child.stop(); return
         case .closed: dead = .crashed; child.stop(); return
