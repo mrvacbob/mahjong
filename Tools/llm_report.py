@@ -93,7 +93,7 @@ def efficiency(rows: list[dict], engine: str) -> dict:
         opts = r["options"]
         if r.get("fallback") or not r["chosen"].startswith("discard ") or not all(o.startswith("discard ") for o in opts):
             continue
-        hand, drawn, melds, riichi = parse_prompt(r["prompt"])
+        hand, drawn, melds, riichi = parse_prompt(r.get("table") or r["prompt"])
         if riichi or len(opts) < 2:
             continue
         tiles = hand + ([drawn] if drawn else [])

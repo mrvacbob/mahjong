@@ -6,9 +6,12 @@ Run it as an external bot that is sent its legal replies:
     ./mj selfplay --length east --timeout 180000 \\
         --seat "0=mjai+offers:python3 Tools/llm_bot.py --model VENDOR/MODEL ..."
 
-Each decision is one self-contained request: the table as this seat sees it and a
-numbered list of the legal actions. The model answers with a number. Nothing is
-remembered between decisions except the table itself.
+The model keeps one conversation for the whole game (`--memory game`, the
+default): each decision adds a message with what has happened since its last
+decision, its hand and a numbered list of the legal actions, and on its own turn
+the whole table as well. It answers with a number. Every decision is asked, a
+forced one included, so the model follows the game turn by turn.
+`--memory none` asks each decision afresh with the whole table and nothing else.
 
 The key is read from --key-file and is never printed or logged. Spending is
 tracked in a ledger file shared by every bot process of a run; once the ledger
@@ -21,7 +24,8 @@ exits.
 
 `--model cli:claude:MODEL` and `--model cli:codex:MODEL` ask a locally installed
 command-line client instead (`claude -p`, `codex exec`), with its tools off and
-in an empty directory, so the model sees only the prompt. Those run on the
+in an empty directory, so the model sees only the prompt. The game's conversation
+is one client session, resumed for each decision. Those run on the
 client's own login, need no key, and are not counted in the ledger.
 """
 
@@ -36,6 +40,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import urllib.error
 import urllib.request
 
@@ -48,10 +53,15 @@ SYSTEM = """You are playing four-player riichi mahjong under {rules} rules.
 Tiles: 1m-9m are manzu, 1p-9p pinzu, 1s-9s souzu; 5mr, 5pr and 5sr are the red fives;
 E S W N are the winds; P is haku (white dragon), F is hatsu (green), C is chun (red).
 Seats are numbered 0 to 3 in turn order. You are seat {seat}.
-On each decision you are shown the table as you see it and a numbered list of
+On each decision you are shown {shown} and a numbered list of
 your legal actions. Choose the action a strong player would. Keep your reasoning
 short, and end your reply with a line of the form
 ANSWER: <number>"""
+
+SHOWN = {
+    "game": "what has happened since your last decision, your hand (and on your own turn the whole table)",
+    "none": "the table as you see it",
+}
 
 
 class Table:
@@ -60,6 +70,7 @@ class Table:
     def __init__(self) -> None:
         self.seat = 0
         self.scores = [0, 0, 0, 0]
+        self.news: list[str] = []  # what has happened since the last decision
         self.reset("E", 1, 0, 0, 0, None, [0, 0, 0, 0], [])
 
     def reset(self, bakaze, kyoku, honba, kyotaku, oya, dora, scores, hand) -> None:
@@ -98,17 +109,22 @@ class Table:
             self.reset(m["bakaze"], m["kyoku"], m["honba"], m["kyotaku"], m["oya"], m["dora_marker"],
                        m["scores"], m["tehais"][self.seat])
             self.last = "The hand has just been dealt."
+            self.news.append(f"--- New hand: {WINDS[self.bakaze]} {self.kyoku}, honba {self.honba}. "
+                             f"Dealer: seat {self.oya}. Scores: {self.scores}. ---")
         elif t == "tsumo":
             self.draws += 1
             if me:
                 self.drawn = m["pai"]
                 self.last = f"You drew {m['pai']}."
+                self.news.append(self.last)
         elif t == "dahai":
             if me:
                 self.take(m["pai"])
             mark = "*" if self.riichi[a] == "declared" else ""
             self.ponds[a].append(m["pai"] + mark)
             self.last = f"{self.who(a).capitalize()} discarded {m['pai']}."
+            self.news.append(self.last[:-1] + (" (the tile just drawn)" if m.get("tsumogiri") else "")
+                             + (", declaring riichi." if mark else "."))
         elif t in ("chi", "pon", "daiminkan"):
             if me:
                 for x in m["consumed"]:
@@ -117,33 +133,58 @@ class Table:
             if self.ponds[m["target"]]:
                 self.ponds[m["target"]][-1] += "(called)"
             self.last = f"{self.who(a).capitalize()} called {t} on {m['pai']}."
+            self.news.append(f"{self.who(a).capitalize()} called {t} on {m['pai']} from seat {m['target']}, "
+                             f"using {' '.join(m['consumed'])}.")
         elif t == "ankan":
             if me:
                 for x in m["consumed"]:
                     self.take(x)
             self.melds[a].append(f"ankan {' '.join(m['consumed'])}")
             self.last = f"{self.who(a).capitalize()} declared a closed kan of {m['consumed'][0]}."
+            self.news.append(self.last)
         elif t == "kakan":
             if me:
                 self.take(m["pai"])
             self.melds[a].append(f"kakan {m['pai']} added to the pon of {' '.join(m['consumed'])}")
             self.last = f"{self.who(a).capitalize()} declared an added kan with {m['pai']}."
+            self.news.append(self.last)
         elif t == "dora":
             self.dora.append(m["dora_marker"])
+            self.news.append(f"New dora indicator: {m['dora_marker']}.")
         elif t == "reach":
             self.riichi[a] = "declared"
             self.last = ("You declared riichi; now choose the riichi discard." if me
                          else f"Seat {a} declared riichi.")
+            if me:
+                self.news.append("You declared riichi.")
         elif t == "reach_accepted":
             self.riichi[a] = "accepted"
             if "scores" in m:
                 self.scores = list(m["scores"])
             self.kyotaku += 1
-        elif t in ("hora", "ryukyoku"):
-            if "scores" in m:
-                self.scores = list(m["scores"])
+        elif t == "hora":
+            self.scores = list(m.get("scores", self.scores))
+            how = "tsumo" if m["target"] == a else f"ron from seat {m['target']}"
+            yaku = ", ".join(f"{n} {v}" for n, v in m.get("yakus", []))
+            self.news.append(f"{self.who(a).capitalize()} won by {how} on {m['pai']} ({yaku}). "
+                             f"Score changes: {m['deltas']}.")
+        elif t == "ryukyoku":
+            self.scores = list(m.get("scores", self.scores))
+            if m.get("reason") == "exhaustive":
+                tenpai = [f"seat {i}" for i, x in enumerate(m["tenpais"]) if x]
+                self.news.append(f"Exhaustive draw. Tenpai: {', '.join(tenpai) or 'nobody'}. "
+                                 f"Score changes: {m['deltas']}.")
+            else:
+                self.news.append(f"Abortive draw ({m.get('reason')}).")
+        elif t == "end_game":
+            self.news.append(f"The game is over. Final scores: {m.get('scores')}.")
 
-    def describe(self) -> str:
+    def take_news(self) -> str:
+        text = "\n".join(self.news)
+        self.news = []
+        return text
+
+    def describe(self, last: bool = True) -> str:
         seat_wind = lambda s: list(WINDS.values())[(s - self.oya) % 4]
         lines = [
             f"Round: {WINDS[self.bakaze]} {self.kyoku}, honba {self.honba}, riichi sticks on the table {self.kyotaku}.",
@@ -162,9 +203,13 @@ class Table:
         lines.append("(A discard marked * declared riichi.)")
         lines.append("")
         lines.append(f"Your hand: {' '.join(self.hand)}" + (f"   drawn: {self.drawn}" if self.drawn else ""))
-        lines.append("")
-        lines.append(self.last)
+        if last:
+            lines.append("")
+            lines.append(self.last)
         return "\n".join(lines)
+
+    def hand_line(self) -> str:
+        return f"Your hand: {' '.join(self.hand)}" + (f"   drawn: {self.drawn}" if self.drawn else "")
 
 
 def tile_key(t: str):
@@ -228,14 +273,20 @@ class Ledger:
             f.write(json.dumps({"t": time.time(), "model": model, "cost": cost}) + "\n")
 
 
-def ask(model: str, key: str, system: str, user: str, args) -> dict:
+def ask(model: str, key: str, messages: list[dict], session: str, args) -> dict:
     body = {
         "model": model,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "messages": messages,
         "max_tokens": args.max_tokens,
         "usage": {"include": True},
+        # Keeps a game's requests on one provider, where its cache is.
+        "session_id": session,
     }
-    if args.reasoning:
+    if model.startswith("anthropic/"):
+        # Claude caches only when asked; this caches the conversation so far and
+        # moves the breakpoint forward as it grows.
+        body["cache_control"] = {"type": "ephemeral"}
+    if args.reasoning != "default":
         body["reasoning"] = {"effort": args.reasoning}
     req = urllib.request.Request(URL, data=json.dumps(body).encode(), method="POST", headers={
         "Authorization": "Bearer " + key,
@@ -254,38 +305,67 @@ def ask(model: str, key: str, system: str, user: str, args) -> dict:
     raise AssertionError("unreachable")
 
 
-def ask_cli(spec: str, system: str, user: str, args) -> dict:
-    """One decision through a command-line client; the reply in OpenRouter's shape."""
-    _, client, *rest = spec.split(":", 2)
-    model = rest[0] if rest else None
-    with tempfile.TemporaryDirectory() as empty:
-        if client == "claude":
-            cmd = ["claude", "-p", "--system-prompt", system, "--tools", "", "--strict-mcp-config",
-                   "--no-session-persistence", "--setting-sources", "", "--output-format", "json"]
-            if model:
-                cmd += ["--model", model]
-            if args.reasoning:
-                cmd += ["--effort", args.reasoning]
-            out = subprocess.run(cmd, input=user, capture_output=True, text=True, cwd=empty,
+class CliSession:
+    """A game's conversation held by a command-line client: one session, resumed
+    for each decision, in a directory of its own with the client's tools off."""
+
+    def __init__(self, spec: str, system: str, args) -> None:
+        _, self.client, *rest = spec.split(":", 2)
+        self.model = rest[0] if rest else None
+        self.system, self.args = system, args
+        self.dir = tempfile.mkdtemp(prefix="llm_bot_")
+        self.id = str(uuid.uuid4()) if self.client == "claude" else None
+        self.turns = 0
+
+    def ask(self, user: str, fresh: bool) -> dict:
+        """`fresh`: no memory wanted, so every decision starts a new session."""
+        args, first = self.args, self.turns == 0 or fresh
+        self.turns += 1
+        effort = None if args.reasoning == "default" else args.reasoning
+        if self.client == "claude":
+            cmd = ["claude", "-p", "--system-prompt", self.system, "--tools", "", "--strict-mcp-config",
+                   "--setting-sources", "", "--output-format", "json"]
+            if fresh:
+                cmd += ["--no-session-persistence"]
+            else:
+                cmd += ["--session-id", self.id] if first else ["--resume", self.id]
+            if self.model:
+                cmd += ["--model", self.model]
+            if effort and effort != "none":
+                cmd += ["--effort", effort]
+            out = subprocess.run(cmd, input=user, capture_output=True, text=True, cwd=self.dir,
                                  timeout=args.http_timeout)
             if out.returncode != 0:
-                raise OSError(f"claude exited {out.returncode}: {out.stderr[-300:]}")
+                raise OSError(f"claude exited {out.returncode}: {(out.stderr or out.stdout)[-300:]}")
             d = json.loads(out.stdout)
             return {"choices": [{"message": {"content": d.get("result") or ""}, "finish_reason": d.get("subtype")}],
                     "usage": {"cli_cost_equivalent": d.get("total_cost_usd"), **(d.get("usage") or {})}}
-        if client == "codex":
-            last = os.path.join(empty, "last.txt")
-            cmd = ["codex", "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-o", last]
-            if model:
-                cmd += ["-m", model]
-            if args.reasoning:
-                cmd += ["-c", f"model_reasoning_effort={args.reasoning}"]
-            out = subprocess.run(cmd + ["-"], input=system + "\n\n" + user, capture_output=True, text=True,
-                                 cwd=empty, timeout=args.http_timeout)
+        if self.client == "codex":
+            last = os.path.join(self.dir, "last.txt")
+            cmd = ["codex", "exec"]
+            if not first:
+                cmd += ["resume", self.id]
+            cmd += ["--skip-git-repo-check", "-o", last]
+            if first:
+                cmd += ["-s", "read-only"] + (["--ephemeral"] if fresh else [])
+            if self.model:
+                cmd += ["-m", self.model]
+            if effort:
+                cmd += ["-c", f"model_reasoning_effort={effort}"]
+            text = (self.system + "\n\n" + user) if first else user
+            out = subprocess.run(cmd + ["-"], input=text, capture_output=True, text=True, cwd=self.dir,
+                                 timeout=args.http_timeout)
             if out.returncode != 0:
                 raise OSError(f"codex exited {out.returncode}: {out.stderr[-300:]}")
-            return {"choices": [{"message": {"content": open(last).read()}, "finish_reason": "stop"}], "usage": {}}
-    raise ValueError(f"unknown client in {spec}")
+            if first and not fresh:
+                found = re.search(r"session id: (\S+)", out.stderr + out.stdout)
+                if not found:
+                    raise OSError("codex gave no session id")
+                self.id = found.group(1)
+            tokens = re.search(r"tokens used\s*\n?\s*([\d,]+)", out.stderr + out.stdout)
+            return {"choices": [{"message": {"content": open(last).read()}, "finish_reason": "stop"}],
+                    "usage": {"cli_tokens_used": int(tokens.group(1).replace(",", "")) if tokens else None}}
+        raise ValueError(f"unknown client {self.client}")
 
 
 def parse_answer(text: str, n: int) -> tuple[int | None, str]:
@@ -308,7 +388,10 @@ def main() -> int:
     ap.add_argument("--budget", type=float, default=0.0, help="stop asking once the ledger reaches this (USD)")
     ap.add_argument("--log", help="append one JSON object per decision")
     ap.add_argument("--max-tokens", type=int, default=8000)
-    ap.add_argument("--reasoning", choices=["low", "medium", "high"])
+    ap.add_argument("--reasoning", choices=["none", "low", "medium", "default"], default="medium",
+                    help="reasoning effort (default: medium, the most the benchmark allows)")
+    ap.add_argument("--memory", choices=["game", "none"], default="game",
+                    help="game: one conversation per game; none: each decision asked afresh")
     ap.add_argument("--http-timeout", type=float, default=150.0)
     args = ap.parse_args()
 
@@ -324,6 +407,9 @@ def main() -> int:
     log = open(args.log, "a") if args.log else None
     table = Table()
     failures = 0  # requests failed in a row
+    session = str(uuid.uuid4())
+    messages: list[dict] = []  # the game's conversation (--memory game)
+    cli_session = None
 
     for line in sys.stdin:
         line = line.strip()
@@ -338,11 +424,28 @@ def main() -> int:
             print('{"type":"none"}', flush=True)
             continue
         listing = "\n".join(f"{i + 1}. {option_text(o)}" for i, o in enumerate(options))
-        user = f"{table.describe()}\n\nYour legal actions:\n{listing}"
-        system = SYSTEM.format(rules=args.rules, seat=table.seat)
-        record = {"t": time.time(), "model": args.model, "seat": table.seat,
+        system = SYSTEM.format(rules=args.rules, seat=table.seat, shown=SHOWN[args.memory])
+        news = table.take_news()
+        if args.memory == "none":
+            user = f"{table.describe()}\n\nYour legal actions:\n{listing}"
+        else:
+            # The whole table on the seat's own turn; on another seat's discard
+            # the news and the hand are enough.
+            own_turn = table.drawn is not None or any(o["type"] == "dahai" for o in options)
+            parts = [news]
+            if own_turn:
+                parts.append("The table now:\n" + table.describe(last=False))
+            else:
+                parts.append(table.hand_line())
+            parts.append(f"Your legal actions:\n{listing}")
+            user = "\n\n".join(x for x in parts if x)
+        if not messages or args.memory == "none":
+            messages = [{"role": "system", "content": system}]
+        messages.append({"role": "user", "content": user})
+        record = {"t": time.time(), "model": args.model, "seat": table.seat, "session": session,
+                  "memory": args.memory, "effort": args.reasoning, "turn": len(messages) // 2,
                   "round": f"{table.bakaze}{table.kyoku}-{table.honba}", "prompt": user,
-                  "options": [option_text(o) for o in options]}
+                  "table": table.describe(), "options": [option_text(o) for o in options]}
         choice, how, text = None, "none", ""
         if fake:
             choice, how = fallback(options), "fake"
@@ -354,7 +457,11 @@ def main() -> int:
         else:
             started = time.time()
             try:
-                reply = ask_cli(args.model, system, user, args) if cli else ask(args.model, key, system, user, args)
+                if cli:
+                    cli_session = cli_session or CliSession(args.model, system, args)
+                    reply = cli_session.ask(user, fresh=args.memory == "none")
+                else:
+                    reply = ask(args.model, key, messages, session, args)
                 usage = reply.get("usage") or {}
                 cost = usage.get("cost")
                 if not cli:
@@ -380,6 +487,15 @@ def main() -> int:
             choice = fallback(options)
             record["fallback"] = True
         record.update(how=how, chosen=option_text(options[choice]))
+        # What the model said stays in its conversation; if it could not be read,
+        # so does what was played for it.
+        said = text or "(no reply)"
+        if record.get("fallback"):
+            said += f"\n\n[No answer could be read. Played for you: {option_text(options[choice])}.]"
+        messages.append({"role": "assistant", "content": said})
+        if cli and record.get("fallback"):
+            # A client session cannot be edited: tell it in the next message.
+            table.news.insert(0, f"[Your last reply could not be read. Played for you: {option_text(options[choice])}.]")
         if log:
             log.write(json.dumps(record) + "\n")
             log.flush()
