@@ -61,9 +61,8 @@ during the game: Shimocha plays right after you, Toimen sits across, and Kamicha
 plays right before you (the only player whose discards you can chi). Seat winds
 change each hand and are given with the table.
 On each decision you are shown {shown} and your
-legal actions. Choose the action a strong player would. Keep your reasoning
-short, and end your reply with a line naming one of the actions as it was listed,
-for example
+legal actions. Keep your reasoning short, and end your reply with a line naming
+one of the actions as it was listed, for example
 ANSWER: discard 6m
 ANSWER: pon 5m 5mr
 ANSWER: pass"""
