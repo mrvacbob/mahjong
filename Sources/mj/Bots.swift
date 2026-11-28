@@ -1,4 +1,4 @@
-// Players for the drivers: built-in random and eager bots, which see only a
+// Players for the drivers: built-in random, eager and filler bots, which see only a
 // `PlayerView` (Docs/Design/engine.md §1), and the interface the mjai adapter also fills.
 
 import Riichi
@@ -55,7 +55,7 @@ struct Substitutions: Sendable {
 }
 
 enum BotKind: String {
-    case random, eager
+    case random, eager, filler
 }
 
 struct BuiltinBot: Player {
@@ -63,7 +63,11 @@ struct BuiltinBot: Player {
     var rng: BotRNG
 
     mutating func decision(_ view: PlayerView) -> Action? {
-        kind == .random ? random(view) : eager(view)
+        switch kind {
+        case .random: random(view)
+        case .eager: eager(view)
+        case .filler: filler(view)
+        }
     }
 
     mutating func random(_ v: PlayerView) -> Action {
@@ -99,6 +103,38 @@ struct BuiltinBot: Player {
         let scored = discards.map { a -> (Action, Int) in
             guard case .discard(let t, _) = a else { return (a, 99) }
             return (a, Self.shantenAfter(v, removing: t))
+        }
+        let best = scored.map(\.1).min()!
+        let top = scored.filter { $0.1 == best }.map(\.0)
+        return top[rng.below(top.count)]
+    }
+}
+
+extension BuiltinBot {
+    /// A seat-filler, like parlor staff making up a table: it plays a plain closed
+    /// hand and stays out of the way. It never calls, kans or declares riichi,
+    /// wins only by tsumo, and once another seat is in riichi discards a tile
+    /// that seat has already discarded whenever it holds one. Otherwise it
+    /// discards to the lowest shanten.
+    mutating func filler(_ v: PlayerView) -> Action {
+        let legal = v.legalActions
+        if legal.contains(.tsumo) { return .tsumo }
+        if legal.contains(.pass) { return .pass }
+        let discards = legal.filter { if case .discard = $0 { true } else { false } }
+        guard !discards.isEmpty else { return legal[0] }
+        let t = v.table
+        let threats = Seat.all.filter { $0 != v.seat && t.riichi[$0.index] != .none }
+        if !threats.isEmpty {
+            // Safe against every riichi seat: each has discarded that kind.
+            let safe = discards.filter { a in
+                guard case .discard(let tile, _) = a else { return false }
+                return threats.allSatisfy { s in t.ponds[s.index].contains { $0.tile.kind == tile.kind } }
+            }
+            if !safe.isEmpty { return safe[rng.below(safe.count)] }
+        }
+        let scored = discards.map { a -> (Action, Int) in
+            guard case .discard(let tile, _) = a else { return (a, 99) }
+            return (a, Self.shantenAfter(v, removing: tile))
         }
         let best = scored.map(\.1).min()!
         let top = scored.filter { $0.1 == best }.map(\.0)

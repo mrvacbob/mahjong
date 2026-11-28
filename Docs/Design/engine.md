@@ -502,7 +502,7 @@ cannot drive a UI).
 Subcommands of `mj` (with no subcommand, it runs the line protocol on stdin):
 
 - `mj selfplay --seed N --games K [--rules tenhou] [--length east] [--bots
-  random|eager|mjai:CMD|mjai+offers:CMD] [--seat N=BOT] [--scenario NAME] [--out DIR] [--legal]
+  random|eager|filler|mjai:CMD|mjai+offers:CMD] [--seat N=BOT] [--scenario NAME] [--out DIR] [--legal]
   [--requests FILE] [--check] [--timeout MS] [--quiet]`. Writes, per game, the mjai
   log and an **engine trace**: the ruleset (a preset name, and `length east` for an
   East-only game: version 1 records nothing else of `Rules`), seed, bots, the
@@ -518,6 +518,9 @@ Subcommands of `mj` (with no subcommand, it runs the line protocol on stdin):
   `start_kyoku` also carries `wall`: the 136 tiles in the layout of section 3, so a
   checker can rebuild the hand without the trace. With an external bot at the table
   each game draws a fresh seed from the system unless `--seed` is given.
+  `filler` bots make up a table without contesting it: closed hand, no calls, kans
+  or riichi, a win only by tsumo, and a discard the riichi seat has already made
+  when they hold one.
   An `mjai+offers:` bot is sent, with each event that asks it for a decision, a
   `possible_actions` list holding every reply the engine will accept (a bot that
   cannot work out its own legal moves, such as `Tools/llm_bot.py`, picks one).

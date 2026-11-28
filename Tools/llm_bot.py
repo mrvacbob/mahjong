@@ -10,7 +10,9 @@ The model keeps one conversation for the whole game (`--memory game`, the
 default): each decision adds a message with what has happened since its last
 decision, its hand and a numbered list of the legal actions, and on its own turn
 the whole table as well. It answers with a number. Every decision is asked, a
-forced one included, so the model follows the game turn by turn.
+forced one included, so the model follows the game turn by turn. Its replies stay
+in the conversation, and so does its hidden reasoning where the provider returns
+it (the client back ends keep theirs in the session).
 `--memory none` asks each decision afresh with the whole table and nothing else.
 
 The key is read from --key-file and is never printed or logged. Spending is
@@ -390,6 +392,8 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=8000)
     ap.add_argument("--reasoning", choices=["none", "low", "medium", "default"], default="medium",
                     help="reasoning effort (default: medium, the most the benchmark allows)")
+    ap.add_argument("--forget-reasoning", action="store_true",
+                    help="keep only the visible replies in the conversation, not the hidden reasoning")
     ap.add_argument("--memory", choices=["game", "none"], default="game",
                     help="game: one conversation per game; none: each decision asked afresh")
     ap.add_argument("--http-timeout", type=float, default=150.0)
@@ -446,7 +450,7 @@ def main() -> int:
                   "memory": args.memory, "effort": args.reasoning, "turn": len(messages) // 2,
                   "round": f"{table.bakaze}{table.kyoku}-{table.honba}", "prompt": user,
                   "table": table.describe(), "options": [option_text(o) for o in options]}
-        choice, how, text = None, "none", ""
+        choice, how, text, thoughts = None, "none", "", None
         if fake:
             choice, how = fallback(options), "fake"
             wins = [i for i, o in enumerate(options) if o["type"] == "hora"]
@@ -468,12 +472,15 @@ def main() -> int:
                     ledger.add(cost if isinstance(cost, (int, float)) else UNKNOWN_COST, args.model)
                 msg = (reply.get("choices") or [{}])[0].get("message") or {}
                 text = msg.get("content") or ""
+                # The model's hidden reasoning, as the provider returned it: it goes
+                # back unchanged with the reply, so the model keeps its own thoughts.
+                thoughts = msg.get("reasoning_details")
                 choice, how = parse_answer(text, len(options))
                 finish = (reply.get("choices") or [{}])[0].get("finish_reason")
                 if choice is None and finish == "length":
                     how = "truncated"  # the token limit ran out before an answer
                 failures = 0
-                record.update(reply=text, usage=usage, seconds=round(time.time() - started, 2),
+                record.update(reply=text, usage=usage, kept_reasoning=bool(thoughts) and not args.forget_reasoning, seconds=round(time.time() - started, 2),
                               finish=(reply.get("choices") or [{}])[0].get("finish_reason"),
                               error=reply.get("error"))
             except (urllib.error.URLError, TimeoutError, OSError, ValueError, subprocess.TimeoutExpired) as e:
@@ -492,7 +499,10 @@ def main() -> int:
         said = text or "(no reply)"
         if record.get("fallback"):
             said += f"\n\n[No answer could be read. Played for you: {option_text(options[choice])}.]"
-        messages.append({"role": "assistant", "content": said})
+        turn = {"role": "assistant", "content": said}
+        if thoughts and not args.forget_reasoning:
+            turn["reasoning_details"] = thoughts
+        messages.append(turn)
         if cli and record.get("fallback"):
             # A client session cannot be edited: tell it in the next message.
             table.news.insert(0, f"[Your last reply could not be read. Played for you: {option_text(options[choice])}.]")

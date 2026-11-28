@@ -104,7 +104,7 @@ func makePlayers(_ specs: [String], seed: UInt64, timeoutMs: Int) throws -> [any
 }
 
 /// `mj selfplay --seed N --games K [--rules tenhou] [--length east|south]
-/// [--bots random|eager|mjai:CMD|mjai+offers:CMD] [--seat N=BOT] [--scenario NAME] [--out DIR] [--legal]
+/// [--bots random|eager|filler|mjai:CMD|mjai+offers:CMD] [--seat N=BOT] [--scenario NAME] [--out DIR] [--legal]
 /// [--requests FILE] [--check] [--timeout MS] [--quiet]`. `--scenario` plays directed
 /// bots on arranged walls (Directed.swift); `--length east` plays East-only games.
 func selfplay(_ args: [String]) throws -> Int32 {
