@@ -184,6 +184,11 @@ where the only legal actions are the discards that leave the hand tenpai (each w
 its own tsumogiri flag). After a call (`TurnStart.call`) only discards from the hand
 are legal, minus the kuikae tiles; there is no drawn tile and so no tsumogiri.
 
+Inside the engine a seat's riichi is one value (`RiichiState`): none, declared,
+pending (the discard is out), or accepted. Whether it is a double riichi is fixed at
+the declaration; ippatsu and the furiten of a passed winning tile exist only in the
+accepted state. `RiichiStatus`, which views show, is its projection.
+
 ### 4.1 Windows and their resolution
 
 When a discard or a kan opens a window, every seat with a non-empty `legalActions`
@@ -270,6 +275,11 @@ Each gets a scenario test (section 8). Numbers in brackets are `rules.md` §4 it
     right after the `kakan`, before the window, so a chankan counts it
     (`Rules.owedDoraAtChainedAddedKan`). A rinshan win right after an open or added
     kan does not see that kan's indicator.
+  - *One ledger keeps the counts* (`KanLedger`): kans made, replacement tiles
+    drawn and kan indicators shown. The dora count, the owed indicator and each
+    seat's kan count are read from it and the melds, so they cannot disagree. Two
+    indicators are owed only for the moment an open or added kan follows one whose
+    indicator is still due.
   - *A kan announcement changes nothing* of the declarer's (hand, drawn tile, melds,
     counts, cached waits) until its robbing window has closed; only an indicator
     owed by an earlier kan may already be shown.
