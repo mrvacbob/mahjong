@@ -61,13 +61,17 @@ during the game: Shimocha plays right after you, Toimen sits across, and Kamicha
 plays right before you (the only player whose discards you can chi). Seat winds
 change each hand and are given with the table.
 On each decision you are shown {shown} and your
-legal actions. Play by choosing a legal action from the list. You may narrate your
-play for yourself and spectators, but end your reply with an answer line in one of
-these forms:
+legal actions. Play by choosing a legal action from the list. {narrate}
+end your reply with an answer line in one of these forms:
 ANSWER: discard <tile to discard>
 ANSWER: pon/chi <the two tiles from your hand>
 ANSWER: ankan/kakan <tile to kan>
 ANSWER: daiminkan/riichi/tsumo/ron/kyuushu/pass"""
+
+NARRATE = {
+    "may": "You may narrate your play for yourself and spectators, but",
+    "do": "Narrate your play for yourself and spectators, and",
+}
 
 SHOWN = {
     "game": "what has happened since your last decision, your hand (and on your own turn the whole table)",
@@ -460,6 +464,8 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=8000)
     ap.add_argument("--reasoning", choices=["none", "low", "medium", "default"], default="medium",
                     help="reasoning effort (default: medium, the most the benchmark allows)")
+    ap.add_argument("--narrate", choices=["may", "do"], default="may",
+                    help="whether the prompt permits or asks for narration of the play")
     ap.add_argument("--forget-reasoning", action="store_true",
                     help="keep only the visible replies in the conversation, not the hidden reasoning")
     ap.add_argument("--memory", choices=["game", "hand", "none"], default="game",
@@ -523,7 +529,7 @@ def main() -> int:
             print('{"type":"none"}', flush=True)
             continue
         listing = options_text(options)
-        system = SYSTEM.format(rules=args.rules, seat=table.seat, shown=SHOWN[args.memory])
+        system = SYSTEM.format(rules=args.rules, shown=SHOWN[args.memory], narrate=NARRATE[args.narrate])
         if args.memory == "hand":
             system += HAND_MEMORY
         news = table.take_news()
@@ -546,7 +552,8 @@ def main() -> int:
                 user = f"Your note to yourself from the earlier hands:\n{note}\n\n{user}"
         messages.append({"role": "user", "content": user})
         record = {"t": time.time(), "model": args.model, "seat": table.seat, "session": session,
-                  "memory": args.memory, "effort": args.reasoning, "turn": len(messages) // 2,
+                  "memory": args.memory, "effort": args.reasoning, "narrate": args.narrate,
+                  "turn": len(messages) // 2,
                   "round": f"{table.bakaze}{table.kyoku}-{table.honba}", "prompt": user,
                   "table": table.describe(), "options": [option_text(o) for o in options]}
         choice, how, text, thoughts = None, "none", "", None

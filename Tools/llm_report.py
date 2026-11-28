@@ -4,7 +4,7 @@
     python3 Tools/llm_report.py GAME_DIR...
 
 Each GAME_DIR holds one game written by `mj selfplay --out` (000000.jsonl) and the
-bot's decisions.jsonl. The model sat in seat 0. For each game this prints:
+bot's decisions file for each model seat (decisions*.jsonl). For each it prints:
 
 - how the answers were read (a clean ANSWER line, a loose number, truncated,
   unreadable, request error, budget) and what the engine substituted;
@@ -119,20 +119,20 @@ def efficiency(rows: list[dict], engine: str) -> dict:
     return {"discards": total, "kept_shanten": kept, "best_ukeire": best, "skipped": skipped}
 
 
-def result(log_path: str) -> dict:
+def result(log_path: str, seat: int = 0) -> dict:
     out = collections.Counter()
     scores = None
     for line in open(log_path):
         m = json.loads(line)
         t = m["type"]
         if t == "hora":
-            if m["actor"] == 0:
+            if m["actor"] == seat:
                 out["wins"] += 1
-            elif m.get("target") == 0:
+            elif m.get("target") == seat:
                 out["deal_ins"] += 1
-        elif t == "reach_accepted" and m["actor"] == 0:
+        elif t == "reach_accepted" and m["actor"] == seat:
             out["riichi"] += 1
-        elif t in ("chi", "pon", "daiminkan") and m["actor"] == 0:
+        elif t in ("chi", "pon", "daiminkan") and m["actor"] == seat:
             out["calls"] += 1
         elif t == "start_kyoku":
             out["hands"] += 1
@@ -140,16 +140,21 @@ def result(log_path: str) -> dict:
             scores = m["scores"]
     if scores:
         order = sorted(range(4), key=lambda s: (-scores[s], s))
-        out["place"] = order.index(0) + 1
-        out["score"] = scores[0]
+        out["place"] = order.index(seat) + 1
+        out["score"] = scores[seat]
     return dict(out)
 
 
 def main() -> int:
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     engine = os.path.join(here, "mj")
+    # A game directory holds one decisions file per model seat.
+    logs = []
     for d in sys.argv[1:]:
-        every = [json.loads(l) for l in open(os.path.join(d, "decisions.jsonl"))]
+        logs += sorted(os.path.join(d, f) for f in os.listdir(d) if f.startswith("decisions") and f.endswith(".jsonl"))
+    for path in logs:
+        d = os.path.dirname(path)
+        every = [json.loads(l) for l in open(path)]
         notes = [r for r in every if r.get("kind") == "note"]
         rows = [r for r in every if r.get("kind") != "note"]
         if not rows:
@@ -162,9 +167,11 @@ def main() -> int:
         out_tokens = [(r.get("usage") or {}).get("completion_tokens") or 0 for r in rows if r.get("usage")]
         eff = efficiency(rows, engine)
         log = os.path.join(d, "000000.jsonl")
-        res = result(log) if os.path.exists(log) else {}
+        res = result(log, rows[0].get("seat", 0)) if os.path.exists(log) else {}
         finished = "place" in res
-        print(f"{rows[0]['model']}  ({os.path.basename(os.path.normpath(d))})" + ("" if finished else "  [game not finished]"))
+        words = sorted(len((r.get("reply") or "").split()) for r in rows)
+        label = " ".join(f"{k}={rows[0][k]}" for k in ("seat", "memory", "effort", "narrate") if k in rows[0])
+        print(f"{rows[0]['model']}  ({os.path.basename(os.path.normpath(d))}; {label})" + ("" if finished else "  [game not finished]"))
         print(f"  decisions {len(rows)}: " + ", ".join(f"{k} {v}" for k, v in how.most_common()))
         if subs:
             print(f"  engine substitutions: {subs.group(1)}")
@@ -179,7 +186,7 @@ def main() -> int:
                   + (f"; {eff['skipped']} skipped" if eff["skipped"] else ""))
         if secs:
             print(f"  cost ${cost:.3f}; median {sorted(secs)[len(secs) // 2]:.1f}s per decision, "
-                  f"total {sum(secs) / 60:.0f} min; median output {sorted(out_tokens)[len(out_tokens) // 2] if out_tokens else 0} tokens")
+                  f"median reply {words[len(words) // 2]} words; total {sum(secs) / 60:.0f} min; median output {sorted(out_tokens)[len(out_tokens) // 2] if out_tokens else 0} tokens")
         print()
     return 0
 
