@@ -172,35 +172,50 @@ func playGame(rules: Rules, seed: UInt64, players: inout [any Player], names: [S
     return GameRecord(game: game, log: log.text, trace: trace, substitutions: subs, decisions: decisions)
 }
 
-/// Parses a trace written by `playGame`.
+/// Parses a trace written by `playGame`: the version line, then header lines,
+/// then decisions. A header after the first decision, a repeated header, an
+/// unknown ruleset and a missing version line are all errors.
 func parseTrace(_ text: String) throws -> (rules: Rules, seed: UInt64, bots: String, scenario: Scenario?,
                                           decisions: [(Seat, Action)]) {
-    var rules: Rules?, seed: UInt64?, bots = ""
-    var length = GameLength.south
+    enum Stage { case version, header, decisions }
+    var stage = Stage.version
+    var rules: Rules?, seed: UInt64?, bots: String?
+    var length: GameLength?
     var scenario: Scenario?
     var decisions: [(Seat, Action)] = []
     for (n, line) in text.split(separator: "\n").enumerated() {
         let parts = line.split(separator: " ")
         guard parts.count == 2 else { throw DriverError.trace("line \(n + 1): \(line)") }
-        switch parts[0] {
-        case "mj-trace": guard parts[1] == "1" else { throw DriverError.trace("unknown version \(parts[1])") }
-        case "rules": rules = parts[1] == "tenhou" ? .tenhou : .mahjongSoul
-        case "length":
-            guard parts[1] == "east" else { throw DriverError.trace("unknown length \(parts[1])") }
-            length = .east
-        case "seed": seed = UInt64(parts[1])
-        case "bots": bots = String(parts[1])
-        case "scenario":
-            guard let sc = Scenario(rawValue: String(parts[1])) else { throw DriverError.trace("unknown scenario \(parts[1])") }
-            scenario = sc
+        let key = parts[0], value = parts[1]
+        if stage == .version {
+            guard key == "mj-trace" else { throw DriverError.trace("line 1 is not the mj-trace version line") }
+            guard value == "1" else { throw DriverError.trace("unknown version \(value)") }
+            stage = .header
+            continue
+        }
+        func header<T>(_ slot: inout T?, _ parsed: T?) throws {
+            guard stage == .header else { throw DriverError.trace("line \(n + 1): header \(key) after the decisions") }
+            guard slot == nil else { throw DriverError.trace("line \(n + 1): \(key) given twice") }
+            guard let parsed else { throw DriverError.trace("line \(n + 1): unknown \(key) \(value)") }
+            slot = parsed
+        }
+        switch key {
+        case "mj-trace": throw DriverError.trace("line \(n + 1): a second version line")
+        case "rules": try header(&rules, value == "tenhou" ? .tenhou : value == "mahjongsoul" ? .mahjongSoul : nil)
+        case "length": try header(&length, value == "east" ? .east : nil)
+        case "seed": try header(&seed, UInt64(value))
+        case "bots": try header(&bots, String(value))
+        case "scenario": try header(&scenario, Scenario(rawValue: String(value)))
         default:
-            guard let s = Int(parts[0]), (0..<4).contains(s), let a = Action(parts[1]) else {
+            guard let s = Int(key), (0..<4).contains(s), let a = Action(value) else {
                 throw DriverError.trace("line \(n + 1): \(line)")
             }
+            stage = .decisions
             decisions.append((Seat(s), a))
         }
     }
+    guard stage != .version else { throw DriverError.trace("empty: no mj-trace version line") }
     guard var rules, let seed else { throw DriverError.trace("missing rules or seed") }
-    rules.length = length
-    return (rules, seed, bots, scenario, decisions)
+    rules.length = length ?? .south
+    return (rules, seed, bots ?? "", scenario, decisions)
 }

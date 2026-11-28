@@ -685,7 +685,8 @@ struct HandChecker {
         var lastKan: String? = nil         // the kan before the current draw
         var riichiDiscard: Seat? = nil     // declared riichi on the last discard
         var declaring: Seat? = nil
-        var kans = [Int](repeating: 0, count: 4)
+        var kans = [Int](repeating: 0, count: 4)  // kans made, not merely announced
+        var announced: Seat? = nil         // an ankan or kakan that may still be robbed
         var chainedKakan = false
         for e in events {
             switch e {
@@ -697,17 +698,20 @@ struct HandChecker {
                 riichiDiscard = declaring == a ? a : nil
                 declaring = nil
                 lastKan = nil
-            case .tsumo: discardAfterOpenKan = false
+            case .tsumo:
+                // The replacement draw is what makes an announced kan a kan.
+                if let a = announced { kans[a.index] += 1; announced = nil }
+                discardAfterOpenKan = false
             case .chi, .pon: discardAfterOpenKan = false
             case .daiminkan(let a, _, _, _):
                 kans[a.index] += 1; openKanBy = a; lastKan = "daiminkan"; discardAfterOpenKan = false
                 tags.append("open_kan")
             case .kakan(let a, _, _):
                 chainedKakan = openKanBy == a  // an earlier open kan's indicator is owed
-                kans[a.index] += 1; openKanBy = a; lastKan = "kakan"
+                announced = a; openKanBy = a; lastKan = "kakan"
                 tags.append("open_kan")
             case .ankan(let a, _):
-                kans[a.index] += 1; lastKan = "ankan"
+                announced = a; lastKan = "ankan"
                 if accepted.contains(a) { tags.append("riichi_ankan") }
             case .hora(let a, let t, _, _, _, _, _, _):
                 if a != t, openKanBy == t, lastKan == "kakan", chainedKakan { tags.append("chankan_of_chained_kan") }

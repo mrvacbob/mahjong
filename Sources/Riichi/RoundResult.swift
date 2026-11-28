@@ -41,7 +41,16 @@ public struct RoundResult: Hashable, Sendable {
     /// Sticks left on the table.
     public let sticks: Int
     public let dealer: Seat
-    public let dealerRepeats: Bool
+
+    /// The dealer keeps the deal: a dealer win, a dealer tenpai at an exhaustive
+    /// draw, or any abortive draw.
+    public var dealerRepeats: Bool {
+        switch outcome {
+        case .wins(let w): w.contains { $0.winner == dealer }
+        case .exhaustiveDraw(let tenpai, _): tenpai.contains(dealer)
+        case .abortiveDraw: true
+        }
+    }
 
     public var wins: [Win] {
         if case .wins(let w) = outcome { w } else { [] }

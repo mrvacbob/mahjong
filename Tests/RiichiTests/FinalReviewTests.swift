@@ -44,6 +44,11 @@ import Testing
             var ev: [Event] = []
             _ = try GameState(rules: .tenhou, seed: 0, position: try GamePosition(scores: even), handsDealt: -1, events: &ev)
         }
+        #expect(throws: InputError.self) {
+            var ev: [Event] = []
+            _ = try GameState(rules: .tenhou, seed: 0, position: try GamePosition(scores: even),
+                              handsDealt: GameState.maxHandsDealt + 1, events: &ev)
+        }
         // A ruleset with three uma entries can be made (no trap on assignment) and is
         // refused wherever it is used.
         var r = Rules.tenhou

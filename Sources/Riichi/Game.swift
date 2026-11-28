@@ -118,18 +118,39 @@ public enum GameFlow {
         if let testScores, testScores.count != 4 {
             throw InputError("testScores", "\(testScores.count) scores, not one per seat")
         }
-        return transition(after: result, at: position, rules: rules, testScores: testScores)
+        switch transition(after: result, at: position, rules: rules, testScores: testScores) {
+        case .continues(let next, let how): return (next, how.transition)
+        case .ends(let end): return (nil, .ends(end))
+        }
+    }
+
+    /// What follows a round: a next hand always comes with the way play goes on,
+    /// and an end never has a next hand.
+    enum AfterRound {
+        case continues(GamePosition, Continuation)
+        case ends(GameEnd)
+    }
+
+    enum Continuation {
+        case ordinary, allLastRepeat, allLastAdvance
+        var transition: GameTransition {
+            switch self {
+            case .ordinary: .ordinary
+            case .allLastRepeat: .allLastRepeat
+            case .allLastAdvance: .allLastAdvance
+            }
+        }
     }
 
     static func transition(after result: RoundResult, at position: GamePosition, rules: Rules,
-                           testScores: [Int]?) -> (GamePosition?, GameTransition) {
+                           testScores: [Int]?) -> AfterRound {
         let scores = result.scores
         let test = testScores ?? scores
         // 1. Below zero ends the game; zero continues.
-        if scores.contains(where: { $0 < 0 }) { return (nil, .ends(.belowZero)) }
+        if scores.contains(where: { $0 < 0 }) { return .ends(.belowZero) }
         // 2. Honba. 3. Dealer repeat.
         let honba = result.nextHonba(after: position.honba)
-        if honba > RoundState.maxRunningHonba { return (nil, .ends(.counterLimit)) }
+        if honba > RoundState.maxRunningHonba { return .ends(.counterLimit) }
         let repeats = result.dealerRepeats
         var next = position
         next.honba = honba
@@ -137,7 +158,7 @@ public enum GameFlow {
         next.scores = scores
         if !repeats {
             // North 4 is the last hand: never wrap to East.
-            if next.kyoku == 4 && next.roundWind == .north { return (nil, .ends(.extensionOver)) }
+            if next.kyoku == 4 && next.roundWind == .north { return .ends(.extensionOver) }
             if next.kyoku == 4 {
                 next.kyoku = 1
                 next.roundWind = next.roundWind.next
@@ -146,25 +167,25 @@ public enum GameFlow {
             }
         }
         // 4. All last.
-        guard isAllLast(position, rules: rules) else { return (next, .ordinary) }
+        guard isAllLast(position, rules: rules) else { return .continues(next, .ordinary) }
         let target = test.contains { $0 >= rules.targetPoints }
         if repeats {
             let abort: Bool = if case .abortiveDraw = result.outcome { true } else { false }
             let dealer = position.dealer
             if !abort && rank(test)[0] == dealer && test[dealer.index] >= rules.targetPoints {
-                return (nil, .ends(.dealerFirst))
+                return .ends(.dealerFirst)
             }
             // An abortive draw in all last always continues (design §5).
-            if !abort && target && !rules.dealerRepeatBeforeTarget { return (nil, .ends(.target)) }
-            return (next, .allLastRepeat)
+            if !abort && target && !rules.dealerRepeatBeforeTarget { return .ends(.target) }
+            return .continues(next, .allLastRepeat)
         }
-        if target { return (nil, .ends(.target)) }
+        if target { return .ends(.target) }
         // The extension is the wind after the scheduled last one; beyond it, the end.
         let extensionWind = lastWind(rules).next
         if next.roundWind.rawValue > extensionWind.rawValue {
-            return (nil, .ends(.extensionOver))
+            return .ends(.extensionOver)
         }
-        return (next, .allLastAdvance)
+        return .continues(next, .allLastAdvance)
     }
 
     /// Leftover sticks to first place, ranks, return points, oka and uma.
@@ -200,6 +221,11 @@ public struct GameState: Sendable {
     public let seed: UInt64
     /// Hands dealt so far, the current one included (keys the next wall).
     public private(set) var handsDealt: Int
+    /// The largest `handsDealt` a game may start from. A game from any position
+    /// deals a bounded number of further hands (the deal passes at most sixteen
+    /// times, with at most `RoundState.maxRunningHonba` repeats between), so the
+    /// count cannot overflow from here.
+    public static let maxHandsDealt = 1 << 32
     /// The current (or, at the end, the last) hand's starting position.
     public private(set) var position: GamePosition
     public private(set) var round: RoundState
@@ -238,14 +264,17 @@ public struct GameState: Sendable {
     /// if given, else the seeded wall for `handsDealt`. Throws if the rules or the
     /// position are out of range: `Rules.validate()`, and the position's honba and
     /// sticks within 0...`RoundState.maxCount` and its scores within
-    /// ±`RoundState.maxScore` (the bounds of `RoundState.init`); `handsDealt` ≥ 0.
+    /// ±`RoundState.maxScore` (the bounds of `RoundState.init`); `handsDealt` within
+    /// 0...`GameState.maxHandsDealt`.
     public init(rules: Rules, seed: UInt64, position: GamePosition, handsDealt: Int = 0, wall: Wall? = nil,
                 walls: (@Sendable (_ seed: UInt64, _ hand: Int) -> Wall)? = nil,
                 startGame: Bool = true, events: inout [Event],
                 observe: ((RoundState, Event) -> Void)? = nil) throws(InputError) {
         try RoundState.check(rules: rules, kyoku: position.kyoku, honba: position.honba,
                              sticks: position.sticks, scores: position.scores)
-        guard (0..<Int.max).contains(handsDealt) else { throw InputError("handsDealt", "\(handsDealt) is negative") }
+        guard (0...GameState.maxHandsDealt).contains(handsDealt) else {
+            throw InputError("handsDealt", "\(handsDealt) is not 0...\(GameState.maxHandsDealt)")
+        }
         self.rules = rules
         self.seed = seed
         self.position = position
@@ -329,14 +358,17 @@ public struct GameState: Sendable {
     /// After a round ends: the transition, then the next hand or the end.
     mutating func advance(_ e: inout Emitter) {
         guard let r = round.result else { return }
-        let (next, transition) = GameFlow.transition(after: r, at: position, rules: rules, testScores: testScores(r))
-        lastRound = (r, transition)
-        guard let next else {
-            guard case .ends(let end) = transition else { preconditionFailure() }
+        let next: GamePosition
+        switch GameFlow.transition(after: r, at: position, rules: rules, testScores: testScores(r)) {
+        case .ends(let end):
+            lastRound = (r, .ends(end))
             let g = GameFlow.final(scores: r.scores, sticks: r.sticks, rules: rules, end: end)
             result = g
             round.emit(.endGame(scores: g.scores), &e)
             return
+        case .continues(let position, let how):
+            lastRound = (r, how.transition)
+            next = position
         }
         position = next
         let wall = walls?(seed, handsDealt) ?? Wall(seed: seed, hand: handsDealt)

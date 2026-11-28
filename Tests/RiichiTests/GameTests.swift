@@ -64,8 +64,12 @@ func playGame(rules: Rules, seed: UInt64, bot: Bot, rng: inout TestRNG,
         let rules = Rules.mahjongSoul
         func result(_ scores: [Int], dealer: Int, repeats: Bool, outcome: RoundResult.Outcome = .exhaustiveDraw(tenpai: [], nagashi: []),
                     sticks: Int = 0) -> RoundResult {
-            RoundResult(outcome: outcome, deltas: [0, 0, 0, 0], scores: scores, sticks: sticks, dealer: Seat(dealer),
-                        dealerRepeats: repeats)
+            // `dealerRepeats` is derived: a dealer tenpai stands in for a repeat.
+            var outcome = outcome
+            if case .exhaustiveDraw = outcome, repeats { outcome = .exhaustiveDraw(tenpai: [Seat(dealer)], nagashi: []) }
+            let r = RoundResult(outcome: outcome, deltas: [0, 0, 0, 0], scores: scores, sticks: sticks, dealer: Seat(dealer))
+            precondition(r.dealerRepeats == repeats)
+            return r
         }
         let even = [25_000, 25_000, 25_000, 25_000]
         // Ordinary: the deal passes, honba +1 after a draw.

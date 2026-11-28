@@ -681,10 +681,10 @@ public struct RoundState: Sendable {
 
     // MARK: endings
 
-    mutating func end(_ outcome: RoundResult.Outcome, dealerRepeats: Bool, _ e: inout Emitter) {
+    mutating func end(_ outcome: RoundResult.Outcome, _ e: inout Emitter) {
         let deltas = (0..<4).map { scores[$0] - initialScores[$0] }
         phase = .ended(RoundResult(outcome: outcome, deltas: deltas, scores: scores, sticks: sticks,
-                                   dealer: dealer, dealerRepeats: dealerRepeats))
+                                   dealer: dealer))
         offers = []
         emit(.endKyoku, &e)
     }
@@ -692,7 +692,7 @@ public struct RoundState: Sendable {
     mutating func abort(_ reason: AbortReason, _ e: inout Emitter) {
         emit(.ryukyoku(reason: .abort(reason), deltas: [0, 0, 0, 0],
                     tenpais: [false, false, false, false], tehais: players.map(\.hand), scores: scores), &e)
-        end(.abortiveDraw(reason), dealerRepeats: true, &e)
+        end(.abortiveDraw(reason), &e)
     }
 
     mutating func exhaustiveDraw(_ e: inout Emitter) {
@@ -715,7 +715,7 @@ public struct RoundState: Sendable {
         for s in 0..<4 { scores[s] += deltas[s] }
         emit(.ryukyoku(reason: .exhaustive, deltas: deltas, tenpais: Seat.all.map(tenpai.contains),
                     tehais: players.map(\.hand), scores: scores), &e)
-        end(.exhaustiveDraw(tenpai: tenpai, nagashi: nagashi), dealerRepeats: tenpai.contains(dealer), &e)
+        end(.exhaustiveDraw(tenpai: tenpai, nagashi: nagashi), &e)
     }
 
     /// `isTenpaiAtDraw` from the cached waits: some wait counts under the rules'
@@ -798,13 +798,11 @@ public struct RoundState: Sendable {
 
     mutating func settle(winners: [Seat], tile: Tile, from: Seat, source: WinSource, _ e: inout Emitter) {
         var wins: [Win] = []
-        var repeats = false
         for (n, w) in winners.enumerated() {
             let h = n == 0 || rules.honbaToEveryRonWinner ? honba : 0
             let scored = scoreWin(w, tile, source: source, honba: h)!
             let tsumo = from == w
             let dealerWin = w == dealer
-            if dealerWin { repeats = true }
             var deltas = [0, 0, 0, 0]
             func pay(_ s: Seat, _ amount: Int) {
                 deltas[s.index] -= amount
@@ -857,7 +855,7 @@ public struct RoundState: Sendable {
             emit(.hora(actor: w, target: from, tile: tile, deltas: deltas, uraMarkers: ura,
                     horaTehais: players[w.index].hand, scored: scored, scores: scores), &e)
         }
-        end(.wins(wins), dealerRepeats: repeats, &e)
+        end(.wins(wins), &e)
     }
 }
 
