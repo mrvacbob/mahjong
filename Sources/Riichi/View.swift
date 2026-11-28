@@ -170,14 +170,20 @@ public struct ViewFolder: Sendable {
         if !asked { t.reacting = nil }
         return t
     }
-    /// An announced kan (a closed kan's four tiles, or an added kan's tile), until
-    /// it commits; nothing changes until then.
-    var pendingKan: (seat: Seat, tiles: [Tile], added: Bool)?
-    /// The next draw is a replacement.
-    var replacementNext = false
-    var riichiDeclared: Seat?
-    var kans = 0
+    /// Where a kan stands between its event and its replacement draw.
+    enum KanStage: Hashable, Sendable {
+        case none
+        /// Announced and not yet made: nothing has changed. It is made by whatever
+        /// follows, unless that is the robbing win or the three-ron abort.
+        case closedAnnounced(Seat, [Tile])
+        case addedAnnounced(Seat, Tile)
+        /// Made: the next draw is its replacement.
+        case replacementDue
+    }
+    var kan = KanStage.none
     var liveDraws = 0
+    /// Kans made, table-wide, from the melds shown.
+    var kans: Int { table.melds.joined().count { $0.kind != .chi && $0.kind != .pon } }
 
     public init(seat: Seat) { table = PlayerView.Table(seat: seat) }
 
@@ -203,15 +209,20 @@ public struct ViewFolder: Sendable {
         // comes just before its replacement draw, which commits it here as well.
         var indicator = false
         if case .dora = e { indicator = true }
-        if let pk = pendingKan, !indicator {
-            pendingKan = nil
+        var announced: (seat: Seat, tiles: [Tile], added: Bool)?
+        switch kan {
+        case .closedAnnounced(let s, let ts): announced = (s, ts, false)
+        case .addedAnnounced(let s, let t): announced = (s, [t], true)
+        case .none, .replacementDue: break
+        }
+        if let pk = announced, !indicator {
+            kan = .none
             if case .hora = e {
                 // Robbed: the robbed tile is the winning tile.
                 if pk.seat == me { removeFromHand(pk.added ? pk.tiles[0] : Tile(pk.tiles[0].kind)) }
             } else if case .ryukyoku = e {
                 // Three rons on the kan: aborted, nothing made.
             } else {
-                kans += 1
                 if pk.seat == me {
                     if let d = table.drawn { insert(d); table.drawn = nil }
                     for x in pk.tiles { table.hand.remove(at: table.hand.firstIndex(of: x)!) }
@@ -224,10 +235,10 @@ public struct ViewFolder: Sendable {
                 } else {
                     table.melds[pk.seat.index].append(TableMeld.ankan(pk.tiles)!)
                 }
-                replacementNext = true
+                kan = .replacementDue
             }
         }
-        if !(indicator && pendingKan != nil) { table.reacting = nil }
+        if !(indicator && announced != nil) { table.reacting = nil }
         switch e {
         case .startGame:
             break
@@ -245,12 +256,10 @@ public struct ViewFolder: Sendable {
             table.doraIndicators = [d]
             table.scores = sc
             table.hand = th[me.index].compactMap { $0 }.sorted()
-            kans = 0
             liveDraws = 0
-            replacementNext = false
-            riichiDeclared = nil
+            kan = .none
         case .tsumo(let a, let t):
-            if replacementNext { replacementNext = false } else { liveDraws += 1 }
+            if kan == .replacementDue { kan = .none } else { liveDraws += 1 }
             if a == me { table.drawn = t }
         case .dahai(let a, let t, let g):
             if a == me {
@@ -260,11 +269,9 @@ public struct ViewFolder: Sendable {
                 }
                 table.drawn = nil
             }
-            let riichi = riichiDeclared == a
-            if riichi {
-                riichiDeclared = nil
-                table.riichi[a.index] = .pending
-            }
+            // The discard after `reach` is the riichi discard.
+            let riichi = table.riichi[a.index] == .declared
+            if riichi { table.riichi[a.index] = .pending }
             let order = table.ponds.reduce(0) { $0 + $1.count }
             table.ponds[a.index].append(PondTile(tile: t, tsumogiri: g, riichi: riichi, calledAway: false, order: order))
             table.reacting = .discard(Discard(seat: a, tile: t, tsumogiri: g, riichi: riichi))
@@ -275,22 +282,20 @@ public struct ViewFolder: Sendable {
             case .pon: meld = TableMeld.pon(taken: t, from: tg, using: c)!
             default:
                 meld = TableMeld.daiminkan(taken: t, from: tg, using: c)!
-                kans += 1
-                replacementNext = true
+                kan = .replacementDue
             }
             table.melds[a.index].append(meld)
             table.ponds[tg.index][table.ponds[tg.index].count - 1].calledAway = true
             if a == me { for x in c { removeFromHand(x) } }
         case .ankan(let a, let c):
-            pendingKan = (a, c.sorted(), false)
+            kan = .closedAnnounced(a, c.sorted())
             table.reacting = .kan(PendingKan(seat: a, tile: Tile(c[0].kind), kind: .closed))
         case .kakan(let a, let t, _):
-            pendingKan = (a, [t], true)
+            kan = .addedAnnounced(a, t)
             table.reacting = .kan(PendingKan(seat: a, tile: t, kind: .added))
         case .dora(let m):
             table.doraIndicators.append(m)
         case .reach(let a):
-            riichiDeclared = a
             table.riichi[a.index] = .declared
         case .reachAccepted(let a, let s):
             table.riichi[a.index] = .accepted

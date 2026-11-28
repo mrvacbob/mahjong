@@ -27,6 +27,64 @@ public enum RiichiStatus: Hashable, Sendable {
     case accepted
 }
 
+/// A seat's riichi from declaration to the end of the hand, with what belongs to
+/// each stage: whether it is a double riichi is fixed at the declaration; ippatsu
+/// and the furiten of a passed winning tile exist only once it is accepted.
+enum RiichiState: Hashable, Sendable {
+    case none
+    case declared(double: Bool)
+    case pending(double: Bool)
+    case accepted(double: Bool, ippatsu: Bool, missedWin: Bool)
+
+    var status: RiichiStatus {
+        switch self {
+        case .none: .none
+        case .declared: .declared
+        case .pending: .pending
+        case .accepted: .accepted
+        }
+    }
+
+    var isDouble: Bool {
+        switch self {
+        case .none: false
+        case .declared(let d), .pending(let d), .accepted(let d, _, _): d
+        }
+    }
+
+    var ippatsu: Bool { if case .accepted(_, true, _) = self { true } else { false } }
+    /// In riichi, let a winning tile pass: furiten for the rest of the hand.
+    var missedWin: Bool { if case .accepted(_, _, true) = self { true } else { false } }
+
+    mutating func declare(double: Bool) {
+        precondition(self == .none, "riichi: declared twice")
+        self = .declared(double: double)
+    }
+
+    /// The riichi discard is out.
+    mutating func discarded() {
+        guard case .declared(let d) = self else { preconditionFailure("riichi: discard without a declaration") }
+        self = .pending(double: d)
+    }
+
+    /// Nobody won on the riichi discard: ippatsu starts.
+    mutating func accept() {
+        guard case .pending(let d) = self else { preconditionFailure("riichi: accepted without a discard") }
+        self = .accepted(double: d, ippatsu: true, missedWin: false)
+    }
+
+    /// A call, or the seat's own next discard, ends ippatsu. Nothing to end before
+    /// acceptance.
+    mutating func endIppatsu() {
+        if case .accepted(let d, _, let m) = self { self = .accepted(double: d, ippatsu: false, missedWin: m) }
+    }
+
+    mutating func missWin() {
+        guard case .accepted(let d, let i, _) = self else { preconditionFailure("riichi: missed win outside riichi") }
+        self = .accepted(double: d, ippatsu: i, missedWin: true)
+    }
+}
+
 /// Pao: `liable` fed the meld that completed `yakuman`.
 public struct Pao: Hashable, Sendable {
     public let liable: Seat
@@ -56,11 +114,12 @@ struct PlayerState: Sendable {
     var pondKinds: UInt64 = 0
     /// `waitMask` of `hand`; valid whenever `hand` holds 13 − 3k tiles.
     var waits: UInt64 = 0
-    var riichi = RiichiStatus.none
-    var doubleRiichi = false
-    var ippatsu = false
+    var riichiState = RiichiState.none
+    var riichi: RiichiStatus { riichiState.status }
+    var doubleRiichi: Bool { riichiState.isDouble }
+    var ippatsu: Bool { riichiState.ippatsu }
     var temporaryFuriten = false
-    var riichiFuriten = false
+    var riichiFuriten: Bool { riichiState.missedWin }
     var kans: Int { melds.count { $0.kind != .chi && $0.kind != .pon } }
     var pao: Pao?
     /// Every discard so far a terminal or honor and none called away.
@@ -359,8 +418,7 @@ public struct RoundState: Sendable {
         case .discard(let t, let tsumogiri):
             discard(seat, t, tsumogiri: tsumogiri, riichi: start == .riichiDeclared, &e)
         case .riichi:
-            players[i].riichi = .declared
-            players[i].doubleRiichi = !anyCallMade && players[i].pond.isEmpty
+            players[i].riichiState.declare(double: !anyCallMade && players[i].pond.isEmpty)
             phase = .turn(seat, .riichiDeclared)
             emit(.reach(actor: seat), &e)
         case .tsumo:
@@ -442,7 +500,7 @@ public struct RoundState: Sendable {
         let i = seat.index
         guard start == .draw || start == .replacementDraw, let d = players[i].drawn else { return }
         if players[i].riichi == .accepted {
-            if players[i].waits & bit(d.kind) != 0 { players[i].riichiFuriten = true }
+            if players[i].waits & bit(d.kind) != 0 { players[i].riichiState.missWin() }
         } else if rules.temporaryFuritenOnDeclinedTsumo && canTsumo(seat, start) {
             players[i].temporaryFuriten = true
         }
@@ -455,7 +513,7 @@ public struct RoundState: Sendable {
         // Tenhou: an owed indicator is flipped immediately before the discard
         // (「後めくり（打牌または続く嶺上の直前）」), so a ron on it counts it.
         if rules.openKanDoraBeforeRon { revealOwed(&e) }
-        if players[i].riichi == .accepted { players[i].ippatsu = false }
+        players[i].riichiState.endIppatsu()
         if tsumogiri {
             players[i].drawn = nil  // the hand is unchanged, and so are its waits
         } else {
@@ -469,7 +527,7 @@ public struct RoundState: Sendable {
         players[i].pond.append(PondTile(tile: t, tsumogiri: tsumogiri, riichi: riichi, calledAway: false, order: order))
         players[i].pondKinds |= bit(t.kind)
         if !t.kind.isYaochu { players[i].nagashi = false }
-        if riichi { players[i].riichi = .pending }
+        if riichi { players[i].riichiState.discarded() }
         emit(.dahai(actor: seat, tile: t, tsumogiri: tsumogiri), &e)
 
         let d = Discard(seat: seat, tile: t, tsumogiri: tsumogiri, riichi: riichi)
@@ -491,15 +549,14 @@ public struct RoundState: Sendable {
                 ? rules.kokushiRobsClosedKan && p.melds.isEmpty && isKokushi(p.counts.adding(kind))
                 : p.waits & bit(kind) != 0
             guard waiting else { continue }
-            if p.riichi == .accepted { players[s.index].riichiFuriten = true }
+            if p.riichi == .accepted { players[s.index].riichiState.missWin() }
             else { players[s.index].temporaryFuriten = true }
         }
     }
 
     mutating func acceptRiichi(_ seat: Seat, _ e: inout Emitter) {
         let i = seat.index
-        players[i].riichi = .accepted
-        players[i].ippatsu = true
+        players[i].riichiState.accept()
         scores[i] -= 1000
         sticks += 1
         emit(.reachAccepted(actor: seat, scores: scores), &e)
@@ -577,7 +634,7 @@ public struct RoundState: Sendable {
         players[i].melds.append(meld)
         players[i].analysisMelds.append(meld.meld)
         anyCallMade = true
-        for s in 0..<4 { players[s].ippatsu = false }
+        for s in 0..<4 { players[s].riichiState.endIppatsu() }
         if rules.temporaryFuritenEndsOnCall { players[i].temporaryFuriten = false }
         checkPao(caller, meld)
         // The state is updated before the event, so that the event shows it settled.
@@ -681,7 +738,7 @@ public struct RoundState: Sendable {
         markFuriten(pk.tile.kind, except: pk.seat, closedKan: pk.kind == .closed)
         kan.make()
         anyCallMade = true
-        for s in 0..<4 { players[s].ippatsu = false }
+        for s in 0..<4 { players[s].riichiState.endIppatsu() }
         switch pk.kind {
         case .closed:
             let k = pk.tile.kind
