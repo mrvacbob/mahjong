@@ -163,6 +163,8 @@ def main() -> int:
         summary = open(os.path.join(d, "summary.txt")).read() if os.path.exists(os.path.join(d, "summary.txt")) else ""
         subs = re.search(r"^substitutions (.*)$", summary, flags=re.M)
         cost = sum((r.get("usage") or {}).get("cost") or 0 for r in every)
+        cost += sum((r.get("first_usage") or {}).get("cost") or 0 for r in every)
+        again = [r for r in rows if r.get("asked_again")]
         secs = [r["seconds"] for r in rows if "seconds" in r]
         out_tokens = [(r.get("usage") or {}).get("completion_tokens") or 0 for r in rows if r.get("usage")]
         eff = efficiency(rows, engine)
@@ -173,6 +175,8 @@ def main() -> int:
         label = " ".join(f"{k}={rows[0][k]}" for k in ("seat", "memory", "effort", "narrate") if k in rows[0])
         print(f"{rows[0]['model']}  ({os.path.basename(os.path.normpath(d))}; {label})" + ("" if finished else "  [game not finished]"))
         print(f"  decisions {len(rows)}: " + ", ".join(f"{k} {v}" for k, v in how.most_common()))
+        if again:
+            print(f"  asked again after an answer that was not legal: {len(again)}, of which {sum(1 for r in again if not r.get('fallback'))} then answered")
         if subs:
             print(f"  engine substitutions: {subs.group(1)}")
         if notes:

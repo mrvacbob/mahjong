@@ -12,7 +12,8 @@ and its legal actions on a line, and on its own turn the whole table as well. It
 answers with the name of an action. Every decision is asked, a forced one
 included, so the model follows the game turn by turn. Its replies stay in the
 conversation, and so does its hidden reasoning where the provider returns it
-(the client back ends keep theirs in the session). A reply cut off at the token
+(the client back ends keep theirs in the session). An answer that is not a legal
+action is asked once more, with every legal answer line spelled out. A reply cut off at the token
 limit is the exception: only the action played is kept. When a hand ends the model is
 asked for a short note to itself, and the next hand opens with that note.
 `--memory game` keeps one conversation for the whole game instead, with no notes.
@@ -607,6 +608,30 @@ def main() -> int:
                 finish = (reply.get("choices") or [{}])[0].get("finish_reason")
                 if choice is None and finish == "length":
                     how = "truncated"  # the token limit ran out before an answer
+                if choice is None and finish != "length":
+                    # An answer that is not a legal action gets one more ask, with
+                    # every legal answer line spelled out.
+                    again = ("That did not give one of your legal actions. Reply with exactly one of these lines:\n"
+                             + "\n".join(f"ANSWER: {option_text(o)}" for o in options))
+                    first = {"role": "assistant", "content": text or "(no reply)"}
+                    if thoughts and not args.forget_reasoning:
+                        first["reasoning_details"] = thoughts
+                    messages += [first, {"role": "user", "content": again}]
+                    record.update(asked_again=True, first_reply=text, first_usage=usage)
+                    if cli:
+                        reply = cli_session.ask(again, fresh=False)
+                    else:
+                        reply = ask(args.model, key, messages, session, args)
+                    usage = reply.get("usage") or {}
+                    cost = usage.get("cost")
+                    if not cli:
+                        ledger.add(cost if isinstance(cost, (int, float)) else UNKNOWN_COST, args.model)
+                    msg = (reply.get("choices") or [{}])[0].get("message") or {}
+                    text = msg.get("content") or ""
+                    thoughts = msg.get("reasoning_details")
+                    choice, how = parse_answer(text, options)
+                    if choice is None and (reply.get("choices") or [{}])[0].get("finish_reason") == "length":
+                        how = "truncated"
                 failures = 0
                 record.update(reply=text, usage=usage, kept_reasoning=bool(thoughts) and not args.forget_reasoning, seconds=round(time.time() - started, 2),
                               finish=(reply.get("choices") or [{}])[0].get("finish_reason"),
