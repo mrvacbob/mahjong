@@ -6,15 +6,15 @@ Run it as an external bot that is sent its legal replies:
     ./mj selfplay --length east --timeout 180000 \\
         --seat "0=mjai+offers:python3 Tools/llm_bot.py --model VENDOR/MODEL ..."
 
-The model keeps one conversation for the whole game (`--memory game`, the
-default): each decision adds a message with what has happened since its last
-decision, its hand and its legal actions on a line, and on its own turn the whole table
-as well. It answers with the name of an action. Every decision is asked, a
-forced one included, so the model follows the game turn by turn. Its replies stay
-in the conversation, and so does its hidden reasoning where the provider returns
-it (the client back ends keep theirs in the session).
-`--memory hand` starts a new conversation each hand: when a hand ends the model
-is asked for a short note to itself, and the next hand opens with that note.
+The model keeps one conversation per hand (`--memory hand`, the default): each
+decision adds a message with what has happened since its last decision, its hand
+and its legal actions on a line, and on its own turn the whole table as well. It
+answers with the name of an action. Every decision is asked, a forced one
+included, so the model follows the game turn by turn. Its replies stay in the
+conversation, and so does its hidden reasoning where the provider returns it
+(the client back ends keep theirs in the session). When a hand ends the model is
+asked for a short note to itself, and the next hand opens with that note.
+`--memory game` keeps one conversation for the whole game instead, with no notes.
 `--memory none` asks each decision afresh with the whole table and nothing else.
 
 The key is read from --key-file and is never printed or logged. Spending is
@@ -489,7 +489,7 @@ def main() -> int:
                     help="whether the prompt permits or asks for narration of the play")
     ap.add_argument("--forget-reasoning", action="store_true",
                     help="keep only the visible replies in the conversation, not the hidden reasoning")
-    ap.add_argument("--memory", choices=["game", "hand", "none"], default="game",
+    ap.add_argument("--memory", choices=["game", "hand", "none"], default="hand",
                     help="game: one conversation per game; hand: one per hand, with a note the "
                          "model writes for itself carried between hands; none: each decision asked afresh")
     ap.add_argument("--http-timeout", type=float, default=150.0)
