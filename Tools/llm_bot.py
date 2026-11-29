@@ -12,7 +12,8 @@ and its legal actions on a line, and on its own turn the whole table as well. It
 answers with the name of an action. Every decision is asked, a forced one
 included, so the model follows the game turn by turn. Its replies stay in the
 conversation, and so does its hidden reasoning where the provider returns it
-(the client back ends keep theirs in the session). When a hand ends the model is
+(the client back ends keep theirs in the session). A reply cut off at the token
+limit is the exception: only the action played is kept. When a hand ends the model is
 asked for a short note to itself, and the next hand opens with that note.
 `--memory game` keeps one conversation for the whole game instead, with no notes.
 `--memory none` asks each decision afresh with the whole table and nothing else.
@@ -626,8 +627,14 @@ def main() -> int:
         said = text or "(no reply)"
         if record.get("fallback"):
             said += f"\n\n[No answer could be read. Played for you: {option_text(options[choice])}.]"
+        cut = record.get("finish") == "length"
+        if cut:
+            # A reply that ran into the token limit is not kept, hidden reasoning
+            # included: a runaway reply left in the conversation invites the next.
+            said = f"[Your reply was cut off at the length limit and is not kept. Played: {option_text(options[choice])}.]"
+            record["dropped"] = True
         turn = {"role": "assistant", "content": said}
-        if thoughts and not args.forget_reasoning:
+        if thoughts and not args.forget_reasoning and not cut:
             turn["reasoning_details"] = thoughts
         messages.append(turn)
         if cli and record.get("fallback"):
