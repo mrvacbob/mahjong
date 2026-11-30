@@ -12,7 +12,8 @@ and its legal actions on a line, and on its own turn the whole table as well. It
 answers with the name of an action. Every decision is asked, a forced one
 included, so the model follows the game turn by turn. Its replies stay in the
 conversation, and so does its hidden reasoning where the provider returns it
-(the client back ends keep theirs in the session). An answer that is not a legal
+(the client back ends keep theirs in the session). The log records whatever
+reasoning text the provider gives back, its own words or a summary. An answer that is not a legal
 action is asked once more, with every legal answer line spelled out. A reply cut off at the token
 limit is the exception: only the action played is kept. When a hand ends the model is
 asked for a short note to itself, and the next hand opens with that note.
@@ -415,7 +416,7 @@ class CliSession:
             cmd = ["codex", "exec"]
             if not first:
                 cmd += ["resume", self.id]
-            cmd += ["--skip-git-repo-check", "-o", last]
+            cmd += ["--skip-git-repo-check", "--json", "-o", last, "-c", "model_reasoning_summary=auto"]
             if first:
                 cmd += ["-s", "read-only"] + (["--ephemeral"] if fresh else [])
             if self.model:
@@ -427,16 +428,39 @@ class CliSession:
                                  timeout=args.http_timeout)
             if out.returncode != 0:
                 raise OSError(f"codex exited {out.returncode}: {out.stderr[-300:]}")
+            events = []
+            for line in out.stdout.splitlines():
+                try:
+                    events.append(json.loads(line))
+                except ValueError:
+                    pass
             if first and not fresh:
-                found = re.search(r"session id: (\S+)", out.stderr + out.stdout)
-                if not found:
+                started = [e.get("thread_id") for e in events if e.get("type") == "thread.started"]
+                if not started or not started[0]:
                     raise OSError("codex gave no session id")
-                self.id = found.group(1)
+                self.id = started[0]
             self.turns += 1
-            tokens = re.search(r"tokens used\s*\n?\s*([\d,]+)", out.stderr + out.stdout)
-            return {"choices": [{"message": {"content": open(last).read()}, "finish_reason": "stop"}],
-                    "usage": {"cli_tokens_used": int(tokens.group(1).replace(",", "")) if tokens else None}}
+            items = [e.get("item") or {} for e in events if e.get("type") == "item.completed"]
+            # The client gives a summary of the reasoning, not the reasoning itself.
+            summary = "\n".join(i.get("text") or "" for i in items if i.get("type") == "reasoning")
+            usage = next((e.get("usage") for e in reversed(events) if e.get("type") == "turn.completed"), None) or {}
+            return {"choices": [{"message": {"content": open(last).read(), "reasoning": summary}, "finish_reason": "stop"}],
+                    "usage": {"cli_" + k: v for k, v in usage.items()}}
         raise ValueError(f"unknown client {self.client}")
+
+
+def thinking_text(msg: dict) -> str:
+    """The reasoning a provider returned with a reply, as text to read: its own
+    words or its summary, whichever it gives. Encrypted reasoning has none."""
+    parts = []
+    for d in msg.get("reasoning_details") or []:
+        if isinstance(d, dict):
+            piece = d.get("text") or d.get("summary")
+            if isinstance(piece, str) and piece.strip():
+                parts.append(piece.strip())
+    if not parts and isinstance(msg.get("reasoning"), str) and msg["reasoning"].strip():
+        parts.append(msg["reasoning"].strip())
+    return "\n\n".join(parts)
 
 
 def canonical(text: str) -> list[str]:
@@ -617,7 +641,7 @@ def main() -> int:
                     if thoughts and not args.forget_reasoning:
                         first["reasoning_details"] = thoughts
                     messages += [first, {"role": "user", "content": again}]
-                    record.update(asked_again=True, first_reply=text, first_usage=usage)
+                    record.update(asked_again=True, first_reply=text, first_usage=usage, first_thinking=thinking_text(msg))
                     if cli:
                         reply = cli_session.ask(again, fresh=False)
                     else:
@@ -633,7 +657,7 @@ def main() -> int:
                     if choice is None and (reply.get("choices") or [{}])[0].get("finish_reason") == "length":
                         how = "truncated"
                 failures = 0
-                record.update(reply=text, usage=usage, kept_reasoning=bool(thoughts) and not args.forget_reasoning, seconds=round(time.time() - started, 2),
+                record.update(reply=text, usage=usage, thinking=thinking_text(msg), kept_reasoning=bool(thoughts) and not args.forget_reasoning, seconds=round(time.time() - started, 2),
                               finish=(reply.get("choices") or [{}])[0].get("finish_reason"),
                               error=reply.get("error"))
             except (urllib.error.URLError, TimeoutError, OSError, ValueError, subprocess.TimeoutExpired) as e:

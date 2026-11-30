@@ -6,7 +6,8 @@
 For each decisions*.jsonl in a GAME_DIR it writes transcript*.md beside it: every
 message the model was sent and every reply, in order, with what was played and a
 flag where the answer was not read cleanly. Replies longer than --clip words are
-cut in the middle. Hidden reasoning is not in the log, so it is not shown.
+cut in the middle. Where the provider returned the model's reasoning, or a
+summary of it, that is shown before the reply.
 """
 
 from __future__ import annotations
@@ -26,6 +27,12 @@ def clip(text: str, limit: int) -> str:
 
 def quote(text: str) -> str:
     return "\n".join("> " + line if line else ">" for line in text.splitlines()) or "> (nothing)"
+
+
+def thinking(text: str | None, limit: int) -> list[str]:
+    if not (text or "").strip():
+        return []
+    return ["<details><summary>Thinking</summary>", "", clip(text, limit), "", "</details>", ""]
 
 
 def render(path: str, limit: int) -> str:
@@ -55,8 +62,10 @@ def render(path: str, limit: int) -> str:
         out += [f"### {n}. played: {r.get('chosen')}" + (f"  ⚠ {'; '.join(flags)}" if flags else ""), "",
                 "```", r.get("prompt") or "", "```", ""]
         if r.get("asked_again"):
+            out += thinking(r.get("first_thinking"), limit)
             out += ["First reply:", "", quote(clip(r.get("first_reply") or "", limit)), "",
                     "Asked again with the legal answer lines. Reply:", ""]
+        out += thinking(r.get("thinking"), limit)
         out += [quote(clip(r.get("reply") or "", limit)), ""]
         if r.get("error"):
             out += [f"Error: `{str(r['error'])[:300]}`", ""]
